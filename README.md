@@ -1,5 +1,7 @@
 # redstone
 
+[![Discord](https://img.shields.io/discord/1568071670097518763?label=discord&logo=discord&logoColor=white&color=5865F2)](https://discord.gg/Fbmc69Gqr7)
+
 Vanilla Minecraft: Bedrock Edition redstone circuits for any Go server: which
 components feed which, how strong each signal is and in what order they update.
 
