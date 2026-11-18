@@ -32,3 +32,12 @@ sys.UpdateChunk(chunkOrigin, w) // for each chunk, after its block ticks
 ```
 
 A `System` is used from one goroutine. Give each unit that ticks on its own its own `System`.
+
+## License
+
+Noncommercial use only: [PolyForm Noncommercial 1.0.0](LICENSE) with Helix's
+[extra permissions](ADDITIONAL-PERMISSIONS.md). Anyone may use it, run servers with it
+(even ones that make money) and sell their own plugins, but nobody may sell Helix or its
+code. Helix's game behaviour is re-engineered from Minecraft's Bedrock Dedicated Server;
+see [NOTICE.md](NOTICE.md). Not an official Minecraft product. Not approved by or
+associated with Mojang or Microsoft.
