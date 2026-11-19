@@ -1,10 +1,10 @@
 # Status
 
-## Status as of 2026-11-04
+## Status as of 2026-11-19
 
 Written from BDS 1.26.60's code and not fully tested. Basic wire, repeaters, torches, lamps and comparators have been tried in game through Helix; nothing has been compared with BDS side by side.
 
-**Built:** wire, torches with burn out and torch rings, repeaters with delay and locking, comparators,
+**Built:** wire, torches with burn out (only when their own output is all that powers them) and torch rings, repeaters with delay and locking, comparators,
 producers, directional producers, pulse capacitors, consumers, powered blocks, path finding, and
 evaluation every 2 game ticks in BDS's four phases.
 
