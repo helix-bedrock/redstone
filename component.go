@@ -612,25 +612,8 @@ func (c *Component) strongestSource() (best int32, looped bool) {
 			picked = self
 		}
 		looped = self != nil && picked == self
-		if looped && otherPowers(s.c, c.pos) {
-			// Something else powers the block too, so the torch just turns off and
-			// stays off, as in BDS; it only flips when its own output is all there is.
-			looped = false
-		}
 	}
 	return best, looped
-}
-
-// otherPowers reports whether block gets direct power from anything other than the
-// torch at torch.
-func otherPowers(block *Component, torch Pos) bool {
-	for j := range block.sources {
-		in := &block.sources[j]
-		if in.direct && in.pos != torch && int32(in.c.Strength())-in.damping > 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // updateDependencies runs on every component after the relationships change.
