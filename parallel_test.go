@@ -8,7 +8,7 @@ import (
 // buildCircuits lays out n separate lever, wire, repeater and lamp lines, one per z, and a
 // torch on a lever's block in each, so islands of several kinds exist side by side.
 func buildCircuits(g *System, w *testWorld, n int32) []*Component {
-	var levers []*Component
+	levers := make([]*Component, 0, n)
 	for z := range n {
 		z *= 4
 		l := lever(g, Pos{0, 0, z}, z%8 == 0)

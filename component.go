@@ -210,12 +210,12 @@ func (c *Component) Strength() int16 {
 
 // SetStrength sets what a producer gives out, or a plain component's strength.
 func (c *Component) SetStrength(strength int32) {
-	switch {
-	case c.kind == KindPulse:
+	switch c.kind {
+	case KindPulse:
 		c.next, c.pulseOn = strength, strength != 0
-	case c.kind == KindRepeater:
+	case KindRepeater:
 		c.setRepeater(strength != 0)
-	case c.kind == KindComparator || c.kind == KindProducer || c.kind == KindTorch:
+	case KindComparator, KindProducer, KindTorch:
 		c.next = strength
 		if c.first {
 			c.strength = int16(strength) //nolint:gosec // strengths are small
