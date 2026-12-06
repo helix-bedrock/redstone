@@ -791,8 +791,8 @@ func (c *Component) addRailSource(s source) bool {
 }
 
 func (c *Component) addToConsumer(t *tracking, damping *int32, direct *bool) bool {
-	if c.hasBlocked && t.current.face == c.blocked {
-		return false
+	if c.hasBlocked {
+		return c.addToPiston(t, damping, direct)
 	}
 	kind := t.nearest.kind
 	was := *direct
@@ -827,6 +827,28 @@ func (c *Component) addToConsumer(t *tracking, damping *int32, direct *bool) boo
 	}
 	added := c.track(t, *damping, *direct, kind == KindConsumer, false)
 	return added && *direct
+}
+
+// addToPiston is BDS's piston consumer. It takes nothing on its blocked face, nothing
+// from a capacitor pointing at it and nothing from a block that is not strongly powered.
+// What it takes keeps whether it was strong, which is how a torch on a powered piston
+// turns off, and the search never goes on through a piston.
+func (c *Component) addToPiston(t *tracking, damping *int32, direct *bool) bool {
+	if t.current.face == c.blocked {
+		return false
+	}
+	switch t.nearest.kind {
+	case KindCapacitor:
+		if t.nearest.c.dir == t.current.face {
+			return false
+		}
+	case KindPowered:
+		if !*direct {
+			return false
+		}
+	}
+	c.track(t, *damping, *direct, t.current.face == c.blocked.Opposite(), false)
+	return false
 }
 
 func (c *Component) addToPowered(t *tracking, damping *int32, direct *bool) bool {
