@@ -239,9 +239,7 @@ func (g *System) Invalidate(pos Pos) {
 		return
 	}
 	if c := g.live(pos); c != nil {
-		for i := range c.sources {
-			g.schedule(c.sources[i].pos, c.sources[i].c)
-		}
+		g.scheduleSourcesAt(c)
 		return
 	}
 	for f := Down; f < NoFace; f++ {
@@ -251,9 +249,16 @@ func (g *System) Invalidate(pos Pos) {
 			continue
 		}
 		g.schedule(n, c)
-		for i := range c.sources {
-			g.schedule(c.sources[i].pos, c.sources[i].c)
-		}
+		g.scheduleSourcesAt(c)
+	}
+}
+
+// scheduleSourcesAt queues what stands at the place each source of c is recorded at. That is
+// not always the component the entry reads: a rail entry taken over by another source keeps the
+// first one's place, and it is the one standing there that searches again.
+func (g *System) scheduleSourcesAt(c *Component) {
+	for i := range c.sources {
+		g.schedule(c.sources[i].pos, g.live(c.sources[i].pos))
 	}
 }
 
@@ -371,6 +376,9 @@ func (g *System) removeNow(pos Pos, c *Component) {
 		}
 		delete(g.relation, pos)
 	}
+	// What fed the one leaving searches again as the entry has it: where a rail entry was
+	// taken over, the component that took it searches from the first one's place, and what
+	// it reaches from there then reads that component.
 	for i := range c.sources {
 		g.schedule(c.sources[i].pos, c.sources[i].c)
 	}
@@ -406,12 +414,10 @@ func keepSources(list []source, drop func(*source) bool) []source {
 	return kept
 }
 
-// scheduleAround queues d and what feeds it.
+// scheduleAround queues d and what stands where each of its sources is recorded.
 func (g *System) scheduleAround(d *Component) {
 	g.schedule(d.pos, d)
-	for i := range d.sources {
-		g.schedule(d.sources[i].pos, d.sources[i].c)
-	}
+	g.scheduleSourcesAt(d)
 }
 
 // scheduleNear queues every component touching pos, on its level and the levels
@@ -421,8 +427,16 @@ func (g *System) scheduleNear(pos Pos) {
 		for f := Down; f < NoFace; f++ {
 			n := pos.Side(f)
 			n.Y += dy
-			if c := g.live(n); c != nil {
-				g.scheduleAround(c)
+			c := g.live(n)
+			if c == nil {
+				continue
+			}
+			// One that starts paths searches again itself; anything else sends what
+			// stands at its sources.
+			if k := c.kind.group(); k == KindProducer || k == KindCapacitor {
+				g.schedule(n, c)
+			} else {
+				g.scheduleSourcesAt(c)
 			}
 		}
 	}
