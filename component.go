@@ -749,45 +749,56 @@ func (c *Component) addSource(t *tracking, damping *int32, direct *bool) bool {
 
 // addToRail is BDS's rail transporter. Power from anything else starts a new reach;
 // power along the rails is what the rail before had, one shorter, still read from the
-// component the search began at.
+// component the search began at. The search goes on along the rails only when the rail
+// ends up with more entries than it had: an entry that took the place of an older one
+// from the same component and side does not count, so a second, longer path from one
+// source to a rail already lit by it stops one rail on.
 func (c *Component) addToRail(t *tracking, damping *int32, direct *bool) bool {
 	if !*direct {
 		return false
 	}
 	if t.nearest.kind != KindRail {
-		return c.addRailSource(source{
+		added, _ := c.addRailSource(source{
 			c: t.origin.c, damping: max(*damping, 1) - 1, pos: t.origin.pos, face: t.current.face, direct: true, reach: c.rules.RailReach,
 		})
+		return added
 	}
-	added := false
+	grew := false
 	for _, s := range t.nearest.c.sources {
 		if s.reach < 2 {
 			continue
 		}
-		if c.addRailSource(source{
+		if _, more := c.addRailSource(source{
 			c: t.origin.c, damping: max(s.damping, 0), pos: s.pos, face: t.current.face, direct: true, reach: s.reach - 1,
-		}) {
-			added = true
+		}); more {
+			grew = true
 		}
 	}
-	return added
+	return grew
 }
 
-// addRailSource adds s unless the rail has it already. Two entries may share a component:
-// they differ by where the power began.
-func (c *Component) addRailSource(s source) bool {
+// addRailSource adds s unless the rail has it already, and reports whether it did and
+// whether the rail has one entry more for it. As every component does in BDS, an entry from
+// the same component on the same side is replaced.
+func (c *Component) addRailSource(s source) (added, grew bool) {
+	if s.c == nil {
+		return false, false
+	}
 	for i := range c.sources {
 		o := &c.sources[i]
 		if o.pos == s.pos && o.reach == s.reach && o.damping == s.damping {
-			return false
+			return false, false
 		}
 	}
-	if s.c == nil {
-		return false
+	for i := range c.sources {
+		if o := &c.sources[i]; o.c == s.c && o.face == s.face {
+			*o = s
+			return true, false
+		}
 	}
 	c.sources = append(c.sources, s)
 	s.c.addDest(c)
-	return true
+	return true, true
 }
 
 func (c *Component) addToConsumer(t *tracking, damping *int32, direct *bool) bool {
