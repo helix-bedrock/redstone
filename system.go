@@ -493,7 +493,12 @@ func (g *System) applyUpdates(w World) {
 		}
 		g.relation[u.pos] = list[:0]
 	}
-	for _, u := range g.updates {
+	// BDS keeps what is queued in a hash table that hands back the newest first, so the
+	// source queued last finds its paths first. The order shows where sources share rails: a
+	// rail copies what the rail before it holds, whoever put it there, so the one that
+	// searches last takes over the entries of the one before.
+	for i := len(g.updates) - 1; i >= 0; i-- {
+		u := g.updates[i]
 		if !u.c.removed {
 			g.findRelationships(u.pos, u.c, w)
 		}
