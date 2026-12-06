@@ -589,6 +589,16 @@ func (g *System) searchLevels(start Pos, t *tracking) {
 		if b := g.poweredAt(down); b == nil || !b.allowUp {
 			g.tryWireAround(start, t, down)
 		}
+	case KindRail:
+		// Rails carry on up and down a slope: the next rail is one level up or down on a side.
+		for _, level := range [...]Pos{up, down} {
+			for _, f := range sides {
+				n := level.Side(f)
+				if c := g.live(n); c != nil && c.kind == KindRail {
+					g.tryPath(start, t, c, n, f)
+				}
+			}
+		}
 	}
 }
 
