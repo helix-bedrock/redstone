@@ -363,20 +363,30 @@ func (c *Component) evaluateConsumer() bool {
 	return c.first || changed
 }
 
-// checkLock locks a repeater with a side input on, stopping its delay line.
+// checkLock locks a repeater with a side input on, stopping its delay line. A repeater
+// whose lock changed reports to the engine, which shows the lock on the block (BDS 1.26.70
+// keeps it in the repeater's locked state).
 func (c *Component) checkLock() {
 	if c.kind != KindRepeater {
 		return
 	}
+	was := c.locked
 	c.locked = false
 	for i := range c.side {
 		if int32(c.side[i].c.Strength()) > c.side[i].damping {
 			c.locked = true
 			c.inputs[1], c.inputs[2], c.inputs[3] = c.inputs[0], c.inputs[0], c.inputs[0]
-			return
+			break
 		}
 	}
+	if c.locked != was {
+		c.needsUpdate = true
+	}
 }
+
+// Locked reports whether a repeater is locked by a side input. It is false for every
+// other kind.
+func (c *Component) Locked() bool { return c.kind == KindRepeater && c.locked }
 
 // cacheRepeater reads the input and counts how long it has been flipping, so
 // pulses shorter than the delay get stretched.

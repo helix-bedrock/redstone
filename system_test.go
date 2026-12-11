@@ -252,3 +252,37 @@ func TestSignalReachRule(t *testing.T) {
 		t.Error("merged component kept its old system's rules")
 	}
 }
+
+// A repeater whose lock changes reports it, though its strength stays the same.
+func TestRepeaterLockReports(t *testing.T) {
+	g, w := New(), newTestWorld()
+	lever(g, Pos{0, 0, 0}, false)
+	r := g.Create(Pos{1, 0, 0}, KindRepeater, West)
+	r.SetAttach(true)
+	r.SetDelay(1)
+	side := lever(g, Pos{1, 0, -2}, false)
+	s := g.Create(Pos{1, 0, -1}, KindRepeater, North)
+	s.SetAttach(true)
+	s.SetDelay(1)
+	run(g, w, 3)
+	if r.Locked() {
+		t.Fatal("locked with its side off")
+	}
+	clear(w.changes)
+	side.SetStrength(maxPower)
+	for range 10 {
+		run(g, w, 1)
+		if r.Locked() {
+			break
+		}
+	}
+	if !r.Locked() {
+		t.Fatal("not locked with a powered repeater at its side")
+	}
+	if _, ok := w.changes[Pos{1, 0, 0}]; !ok || r.Strength() != 0 {
+		t.Fatalf("lock not reported: changes %v, strength %d", w.changes, r.Strength())
+	}
+	if s.Locked() != false || side.Locked() {
+		t.Fatal("only repeaters with a side input lock")
+	}
+}
