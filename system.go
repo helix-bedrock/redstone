@@ -604,10 +604,11 @@ func (g *System) searchLevels(start Pos, t *tracking) {
 		}
 		g.tryWireAround(start, t, down)
 	case KindWire:
-		if a := g.poweredAt(up); a == nil || a.allowUp {
+		toUp, toDown := g.wireLevels(pos)
+		if toUp {
 			g.tryWireAround(start, t, up)
 		}
-		if b := g.poweredAt(down); b == nil || !b.allowUp {
+		if toDown {
 			g.tryWireAround(start, t, down)
 		}
 	case KindRail:
@@ -619,6 +620,77 @@ func (g *System) searchLevels(start Pos, t *tracking) {
 					g.tryPath(start, t, c, n, f)
 				}
 			}
+		}
+	}
+}
+
+// EachRailAlong calls fn for each rail the rail at p shares power with along its line: the
+// rails a power the rail at p takes directly is carried on to, which are also the rails
+// whose direct power is carried to it. It follows the rails as a signal's search does
+// (railJoins, and one level up or down for a slope) both ways, at most Rules.RailReach - 1
+// rails away, and gives each rail's component, position and how many rails away it is (1
+// for the next). Nothing happens when p holds no rail. Runs: as Component.EachSource.
+func (g *System) EachRailAlong(p Pos, fn func(c *Component, pos Pos, steps int32)) {
+	c := g.live(p)
+	if c == nil || c.kind != KindRail {
+		return
+	}
+	g.railWalk(c, p, c.dir, 1, fn)
+	g.railWalk(c, p, c.dir.Opposite(), 1, fn)
+}
+
+// railWalk is EachRailAlong one way: from the rail c at pos towards its face f, the rails
+// steps and more away.
+func (g *System) railWalk(c *Component, pos Pos, f Face, steps int32, fn func(c *Component, pos Pos, steps int32)) {
+	if steps >= g.rules.RailReach {
+		return
+	}
+	for _, at := range [...]Pos{pos.Side(f), pos.Side(Up).Side(f), pos.Side(Down).Side(f)} {
+		if o := g.live(at); o != nil && c.railJoins(o, f) {
+			fn(o, at, steps)
+			g.railWalk(o, at, f, steps+1, fn)
+		}
+	}
+}
+
+// wireLevels is whether a signal on the wire at pos may try the wire one level up (the block
+// above lets it past) and one level down (the block below lets it down).
+func (g *System) wireLevels(pos Pos) (up, down bool) {
+	a, b := g.poweredAt(pos.Side(Up)), g.poweredAt(pos.Side(Down))
+	return a == nil || a.allowUp, b == nil || !b.allowUp
+}
+
+// EachWireStep calls fn for each wire a signal on the wire at p moves on to, by the rules of
+// a signal's search: the wire beside it, and the wire one level up or down that the blocks
+// in between let it reach (wireLevels, allowWire). Nothing happens when p holds no wire.
+// Runs: as Component.EachSource.
+func (g *System) EachWireStep(p Pos, fn func(n Pos)) {
+	c := g.live(p)
+	if c == nil || c.kind.group() != KindWire {
+		return
+	}
+	from := slot{c: c, pos: p, face: c.dir, kind: KindWire}
+	try := func(n Pos, f Face) {
+		o := g.live(n)
+		if o == nil || o.kind.group() != KindWire {
+			return
+		}
+		t := tracking{current: slot{c: o, pos: n, face: f, kind: KindWire}, nearest: from, second: from}
+		direct := true
+		if c.allowWire(g, &t, &direct) {
+			fn(n)
+		}
+	}
+	for _, f := range sides {
+		try(p.Side(f), f)
+	}
+	up, down := g.wireLevels(p)
+	for _, level := range [...]Pos{p.Side(Up), p.Side(Down)} {
+		if level.Y > p.Y && !up || level.Y < p.Y && !down {
+			continue
+		}
+		for _, f := range sides {
+			try(level.Side(f), f)
 		}
 	}
 }

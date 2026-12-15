@@ -74,6 +74,9 @@ type Component struct {
 	// rails, activator rails to activator rails.
 	railGroup int32
 
+	// role is the role the engine set (SetRole), RoleNone for the kind's own.
+	role Role
+
 	// Wire.
 	cached int32
 
@@ -117,6 +120,19 @@ func newComponent(k Kind, rules *Rules) *Component {
 
 // Kind returns what the component is.
 func (c *Component) Kind() Kind { return c.kind }
+
+// Role returns the part the component plays in its circuit: the one SetRole set, or else
+// its kind's (Kind.Role). It is a description only: no circuit rule reads it.
+func (c *Component) Role() Role {
+	if c.role != RoleNone {
+		return c.role
+	}
+	return c.kind.Role()
+}
+
+// SetRole sets the part the component plays, for a block whose role is not its kind's:
+// RoleNone gives it its kind's again. It changes nothing the circuit does.
+func (c *Component) SetRole(r Role) { c.role = r }
 
 // Pos returns where the component is.
 func (c *Component) Pos() Pos { return c.pos }
@@ -1081,11 +1097,23 @@ func (c *Component) allowConnection(g *System, t *tracking, direct *bool) bool {
 	case KindWire:
 		return c.allowWire(g, t, direct)
 	case KindRail:
-		f := t.current.face
-		return t.current.kind == KindRail && t.current.c.railGroup == c.railGroup && t.current.c.dir == c.dir &&
-			(f == c.dir || f == c.dir.Opposite())
+		return t.current.kind == KindRail && c.railJoins(t.current.c, t.current.face)
 	}
 	return true
+}
+
+// railJoins is whether the rail c passes power on to the rail o that lies on its face f (on
+// the same level, or one up or down for a slope): o is the same kind of rail (powered rails
+// only carry to powered rails, activator rails to activator rails), runs the same way, and
+// lies along that way.
+func (c *Component) railJoins(o *Component, f Face) bool {
+	return o.kind == KindRail && o.railGroup == c.railGroup && o.dir == c.dir && (f == c.dir || f == c.dir.Opposite())
+}
+
+// carried is whether the source is one a rail holds only because the rail before it passed
+// the power on, not one that powers the rail itself.
+func (c *Component) carried(s *source) bool {
+	return c.kind == KindRail && s.reach < c.rules.RailReach
 }
 
 // allowTorch also records what the torch stands on as feeding the torch, so it
@@ -1152,31 +1180,63 @@ func (c *Component) allowWire(g *System, t *tracking, direct *bool) bool {
 	return true
 }
 
-// EachSource calls fn for each source feeding the component, as the graph keeps them: the
-// source's position (the part the power starts from, such as a lever or a repeater, not the
-// wire in between), the strength that reaches this component (the source's strength less
-// the loss on the way, at least 0), the face the power enters this component by, and side
-// for a side input of a repeater or comparator. A source is not always next to the
-// component: the graph links every part a signal reaches, wire and powered blocks
-// included, to the part it started from. A component that reaches itself (a comparator
-// whose output wire runs back into its side) lists itself. Components taken out of the
-// graph are skipped. Runs: where the System's other calls run, not during an evaluation.
-func (c *Component) EachSource(fn func(pos Pos, strength int32, face Face, side bool)) {
+// Link is one link of the graph between a source and a component it feeds, as EachSource
+// and EachDest give it.
+type Link struct {
+	// Pos is the other end's position: the source's for EachSource, the fed component's for
+	// EachDest.
+	Pos Pos
+	// Strength is the strength that reaches the fed component: the source's strength less
+	// Loss, at least 0.
+	Strength int32
+	// Loss is how much strength is lost on the way, a step for each wire after the first.
+	Loss int32
+	// Face is the face the power enters the fed component by.
+	Face Face
+	// Side is a side input of a repeater or comparator.
+	Side bool
+	// Carried is a source a rail holds only because the rails before it passed the power on
+	// (System.EachRailAlong finds the rails that take it directly).
+	Carried bool
+}
+
+// EachSource calls fn for each source feeding the component, as the graph keeps them (see
+// Link). A source is the part the power starts from, such as a lever or a repeater, not the
+// wire in between, and is not always next to the component: the graph links every part a
+// signal reaches, wire and powered blocks included, to the part it started from. A
+// component that reaches itself (a comparator whose output wire runs back into its side)
+// lists itself. Components taken out of the graph are skipped. Runs: where the System's
+// other calls run, not during an evaluation.
+func (c *Component) EachSource(fn func(l Link)) {
 	for side, list := range [2][]source{c.sources, c.side} {
 		for i := range list {
 			if s := &list[i]; s.c != nil && !s.c.removed {
-				fn(s.pos, max(int32(s.c.Strength())-s.damping, 0), s.face, side == 1)
+				fn(Link{Pos: s.pos, Strength: max(int32(s.c.Strength())-s.damping, 0), Loss: s.damping, Face: s.face, Side: side == 1, Carried: c.carried(s)})
 			}
 		}
 	}
 }
 
-// EachDest calls fn for each component this one feeds: its position, the strength that
-// reaches it from this component, the face it enters by, and side for a side input. These
-// are every component the signal reaches, wire and powered blocks included, not only the
-// ones next to it. A component taken out of the graph stays in the dests of what fed it
-// (removeNow does not drop it there); it is skipped. Runs: as EachSource.
-func (c *Component) EachDest(fn func(pos Pos, strength int32, face Face, side bool)) {
+// SourceLoss is the least strength lost on the way from the source at pos to the component
+// (Link.Loss), and false when the component has no such source. Runs: as EachSource.
+func (c *Component) SourceLoss(pos Pos) (int32, bool) {
+	loss, found := int32(0), false
+	for _, list := range [2][]source{c.sources, c.side} {
+		for i := range list {
+			if s := &list[i]; s.pos == pos && s.c != nil && !s.c.removed && (!found || s.damping < loss) {
+				loss, found = s.damping, true
+			}
+		}
+	}
+	return loss, found
+}
+
+// EachDest calls fn for each component this one feeds (see Link; Pos is the fed
+// component's). These are every component the signal reaches, wire and powered blocks
+// included, not only the ones next to it. A component taken out of the graph stays in the
+// dests of what fed it (removeNow does not drop it there); it is skipped. Runs: as
+// EachSource.
+func (c *Component) EachDest(fn func(l Link)) {
 	for _, d := range c.dests {
 		if d.c == nil || d.c.removed {
 			continue
@@ -1184,7 +1244,7 @@ func (c *Component) EachDest(fn func(pos Pos, strength int32, face Face, side bo
 		for side, list := range [2][]source{d.c.sources, d.c.side} {
 			for i := range list {
 				if s := &list[i]; s.c == c {
-					fn(d.c.pos, max(int32(c.Strength())-s.damping, 0), s.face, side == 1)
+					fn(Link{Pos: d.c.pos, Strength: max(int32(c.Strength())-s.damping, 0), Loss: s.damping, Face: s.face, Side: side == 1, Carried: d.c.carried(s)})
 				}
 			}
 		}

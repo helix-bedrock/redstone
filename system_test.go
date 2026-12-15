@@ -286,3 +286,27 @@ func TestRepeaterLockReports(t *testing.T) {
 		t.Fatal("only repeaters with a side input lock")
 	}
 }
+
+// TestKindRoles checks the role of every kind, and that SetRole overrides it.
+func TestKindRoles(t *testing.T) {
+	want := map[Kind]Role{
+		KindProducer: RoleProducer, KindPulse: RoleProducer, KindTorch: RoleProducer,
+		KindRepeater: RoleProducer, KindComparator: RoleProducer,
+		KindConsumer: RoleConsumer, KindRail: RoleConsumer,
+		KindWire: RoleTransporter, KindPowered: RoleTransporter,
+	}
+	for k, r := range want {
+		if got := k.Role(); got != r {
+			t.Errorf("kind %#x has role %v, want %v", uint32(k), got, r)
+		}
+	}
+	c := newComponent(KindPowered, &Rules{})
+	c.SetRole(RoleConsumer)
+	if c.Role() != RoleConsumer {
+		t.Errorf("SetRole did not take: %v", c.Role())
+	}
+	c.SetRole(RoleNone)
+	if c.Role() != RoleTransporter {
+		t.Errorf("RoleNone did not give the kind's role back: %v", c.Role())
+	}
+}

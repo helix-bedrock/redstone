@@ -76,6 +76,51 @@ const (
 // group returns the group k belongs to.
 func (k Kind) group() Kind { return k & 0xFFFF0000 }
 
+// Role is the part a component plays in a circuit, as players and tools describe it. It is
+// a description only: no circuit rule reads it.
+type Role uint8
+
+const (
+	// RoleNone is no role: not a component.
+	RoleNone Role = iota
+	// RoleProducer gives power: levers, buttons, plates, redstone blocks, observers, torches,
+	// repeaters, comparators, sensors and other sources.
+	RoleProducer
+	// RoleConsumer acts on power: lamps, pistons, doors, rails and every other block that
+	// does something when powered.
+	RoleConsumer
+	// RoleTransporter carries power on: redstone wire, and the solid blocks power passes into.
+	RoleTransporter
+)
+
+// roleNames are the roles' names, by Role.
+var roleNames = [...]string{RoleNone: "none", RoleProducer: "producer", RoleConsumer: "consumer", RoleTransporter: "transporter"}
+
+// String returns the role's name: "producer", "consumer", "transporter" or "none".
+func (r Role) String() string {
+	if int(r) < len(roleNames) {
+		return roleNames[r]
+	}
+	return roleNames[RoleNone]
+}
+
+// Role returns the role a component of kind k plays, the one table of roles: producers and
+// the capacitors (torches, repeaters, comparators, observers' pulses), which give power, are
+// producers; consumers and rails are consumers; wire and powered blocks are transporters. An
+// engine whose block plays another role than its kind's (a block it makes a powered block
+// for a while, say) sets it with Component.SetRole.
+func (k Kind) Role() Role {
+	switch k.group() {
+	case KindProducer, KindCapacitor:
+		return RoleProducer
+	case KindConsumer, KindRail:
+		return RoleConsumer
+	case KindWire, KindPowered:
+		return RoleTransporter
+	}
+	return RoleNone
+}
+
 // Power is what a block that is not a component does with power it is given.
 type Power uint8
 
