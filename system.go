@@ -111,6 +111,9 @@ type System struct {
 	islands  []island
 	stale    bool
 	islandFn func(i int)
+
+	// rec is the record of the last evaluation's changes, off unless Record turned it on.
+	rec recorder
 }
 
 // New returns an empty System.
@@ -950,6 +953,11 @@ func (g *System) EvaluateParallel(w World, run Runner) {
 		l.loaded = w == nil || w.ChunksLoaded(l.origin, g.rules.LoadRadius)
 	}
 	g.evaluated = true
+	if g.rec.on {
+		// Recorded evaluations run in Evaluate's order, on this goroutine.
+		g.rec.begin()
+		run = nil
+	}
 	if run == nil {
 		g.runPhase(phaseCache)
 		g.runPhase(phaseProducer)
@@ -973,26 +981,35 @@ func (g *System) runPhase(phase uint8) {
 			continue
 		}
 		for i := range l.entries {
-			runEntry(&l.entries[i], phase)
+			if runEntry(&l.entries[i], phase) && g.rec.on {
+				g.rec.add(l.entries[i].c, phase)
+			}
 		}
 	}
 }
 
-// runEntry runs one phase of one component.
-func runEntry(e *entry, phase uint8) {
+// runEntry runs one phase of one component, and reports whether the component changed in
+// it: its evaluation told its block or changed its strength, or its lock changed.
+func runEntry(e *entry, phase uint8) bool {
 	if e.phases&phase == 0 || e.c.removed {
-		return
+		return false
 	}
 	switch phase {
 	case phaseCache:
 		e.c.cache()
 	case phaseLock:
+		was := e.c.locked
 		e.c.checkLock()
+		return e.c.locked != was
 	default:
+		strength, on := e.c.strength, e.c.on
 		if e.c.evaluate() {
 			e.c.needsUpdate = true
+			return true
 		}
+		return e.c.strength != strength || e.c.on != on
 	}
+	return false
 }
 
 // island is a circuit no other reaches: its components, in Evaluate's order.

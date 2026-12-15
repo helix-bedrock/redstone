@@ -29,6 +29,7 @@ go test ./...
 | `types.go` | Positions, faces, kinds, `World` |
 | `component.go` | What each kind of component does |
 | `system.go` | The graph: adding, removing, finding paths, evaluating in phases |
+| `record.go` | The off-by-default record of what changed in the last evaluation, for debug tools |
 
 ## Where this differs from BDS on purpose
 

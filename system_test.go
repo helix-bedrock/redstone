@@ -340,3 +340,51 @@ func TestKindRoles(t *testing.T) {
 		t.Errorf("RoleNone did not give the kind's role back: %v", c.Role())
 	}
 }
+
+func TestRecordChanges(t *testing.T) {
+	g, w := New(), newTestWorld()
+	l := lever(g, Pos{0, 0, 0}, false)
+	for x := int32(1); x <= 3; x++ {
+		g.Create(Pos{x, 0, 0}, KindWire, Down)
+	}
+	lamp := g.Create(Pos{4, 0, 0}, KindConsumer, NoFace)
+	lamp.SetSideInput(true)
+	lamp.SetFromCapacitor(false)
+	run(g, w, 3)
+	if list, _, round := g.Changes(); len(list) != 0 || round != 0 || g.Recording() {
+		t.Fatalf("recording off: %d changes, round %d", len(list), round)
+	}
+	g.Record(2)
+	l.SetStrength(maxPower)
+	run(g, w, 1)
+	list, dropped, round := g.Changes()
+	if round != 1 || len(list) != 2 || dropped == 0 {
+		t.Fatalf("limit 2: %d changes, %d dropped, round %d", len(list), dropped, round)
+	}
+	g.Record(16)
+	l.SetStrength(0)
+	run(g, w, 1)
+	l.SetStrength(maxPower)
+	run(g, w, 1)
+	list, dropped, _ = g.Changes()
+	// The lever itself is set by the engine, outside the evaluation: the wire and lamp change.
+	if dropped != 0 || len(list) != 4 {
+		t.Fatalf("lever on: %d changes, %d dropped, want 4 and 0: %+v", len(list), dropped, list)
+	}
+	if list[0].Pos != (Pos{1, 0, 0}) || list[0].Phase != PhaseOther || list[0].Strength != maxPower {
+		t.Fatalf("first change %+v, want the first wire in the other phase at 15", list[0])
+	}
+	if last := list[3]; last.Pos != (Pos{4, 0, 0}) || last.Phase != PhaseOther {
+		t.Fatalf("last change %+v, want the lamp in the other phase", last)
+	}
+	if n := testing.AllocsPerRun(20, func() { g.Evaluate(w) }); n != 0 {
+		t.Fatalf("recorded evaluation allocates %v times", n)
+	}
+	if list, _, _ = g.Changes(); len(list) != 0 {
+		t.Fatalf("an evaluation with no change kept %d", len(list))
+	}
+	g.Record(0)
+	if list, _, _ = g.Changes(); list != nil || g.Recording() {
+		t.Fatal("recording still on after Record(0)")
+	}
+}
