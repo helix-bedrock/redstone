@@ -1052,6 +1052,27 @@ func (c *Component) dropSources(list []source, drop func(*source) bool) []source
 	return kept
 }
 
+// hasSourceAny reports whether from feeds the component, in either list.
+func (c *Component) hasSourceAny(from *Component) bool {
+	if c.hasSource(from) {
+		return true
+	}
+	for i := range c.side {
+		if c.side[i].c == from {
+			return true
+		}
+	}
+	return false
+}
+
+// forgetSources drops every entry of a component leaving the graph, so it leaves the dests of
+// what fed it, as BDS's component does when it is destroyed.
+func (c *Component) forgetSources() {
+	all := func(*source) bool { return true }
+	c.sources = c.dropSources(c.sources, all)
+	c.side = c.dropSources(c.side, all)
+}
+
 // hasSource reports whether from feeds the component.
 func (c *Component) hasSource(from *Component) bool {
 	for i := range c.sources {
@@ -1233,9 +1254,8 @@ func (c *Component) SourceLoss(pos Pos) (int32, bool) {
 
 // EachDest calls fn for each component this one feeds (see Link; Pos is the fed
 // component's). These are every component the signal reaches, wire and powered blocks
-// included, not only the ones next to it. A component taken out of the graph stays in the
-// dests of what fed it (removeNow does not drop it there); it is skipped. Runs: as
-// EachSource.
+// included, not only the ones next to it. A component taken out of the graph leaves the dests
+// of what fed it; one marked for removal and not yet out is skipped. Runs: as EachSource.
 func (c *Component) EachDest(fn func(l Link)) {
 	for _, d := range c.dests {
 		if d.c == nil || d.c.removed {

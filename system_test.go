@@ -139,6 +139,36 @@ func TestRemoveDropsSource(t *testing.T) {
 	}
 }
 
+// A torch beside a lever is fed by it. Taken out, it leaves the lever's dests, as BDS's
+// component does when it is destroyed, while the wire on the lever's other side keeps it.
+func TestRemoveLeavesFeederDests(t *testing.T) {
+	g, w := New(), newTestWorld()
+	l := lever(g, Pos{0, 0, 0}, true)
+	g.Create(Pos{1, 0, 0}, KindWire, Down)
+	g.Create(Pos{-1, 0, 0}, KindTorch, East).SetTorchOn(true)
+	run(g, w, 3)
+	torch := g.At(Pos{-1, 0, 0})
+	feeds := func(c *Component) bool {
+		for _, d := range l.dests {
+			if d.c == c {
+				return true
+			}
+		}
+		return false
+	}
+	if !feeds(torch) {
+		t.Fatal("the lever does not feed the torch")
+	}
+	g.Remove(Pos{-1, 0, 0})
+	run(g, w, 2)
+	if feeds(torch) {
+		t.Error("the removed torch is still in the lever's dests")
+	}
+	if got := g.Strength(Pos{1, 0, 0}); got != 15 {
+		t.Errorf("wire: strength %d, want 15", got)
+	}
+}
+
 func TestInterval(t *testing.T) {
 	g := New()
 	want := []bool{true, false, true, false, true}

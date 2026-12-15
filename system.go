@@ -354,7 +354,12 @@ func (g *System) UpdateDependencies(w World) {
 	g.evaluated = false
 }
 
-// removeNow takes c out of the graph and queues everything that may have used it.
+// removeNow takes c out of the graph as BDS does. Its relationship list goes, and only the
+// components c feeds lose entries: each drops every entry recorded at pos, whichever component
+// it reads, and then any left that read c, queueing itself for those. Other components its
+// search reached keep what they hold, so an entry of another source's that a rail copied with
+// c's place is kept where c never fed that rail. What fed c and what stands beside pos search
+// again, and c leaves the dests of what fed it.
 func (g *System) removeNow(pos Pos, c *Component) {
 	if g.all[pos] == c {
 		delete(g.all, pos)
@@ -369,11 +374,6 @@ func (g *System) removeNow(pos Pos, c *Component) {
 				}
 			}
 		}
-		for _, r := range g.relation[pos] {
-			if d := g.live(r.pos); d != nil {
-				d.removeSourceAt(pos, c)
-			}
-		}
 		delete(g.relation, pos)
 	}
 	// What fed the one leaving searches again as the entry has it: where a rail entry was
@@ -384,34 +384,22 @@ func (g *System) removeNow(pos Pos, c *Component) {
 	}
 	for len(c.dests) > 0 {
 		d := c.dests[0].c
-		c.dests = c.dests[1:]
-		g.schedule(d.pos, d)
-		d.removeSourceOfLeaving(c)
+		d.removeSourceAt(pos, c)
+		if d.hasSourceAny(c) {
+			g.schedule(d.pos, d)
+			d.removeSourceOf(c)
+		}
+		// Counts that went wrong must not keep the loop going.
+		if len(c.dests) > 0 && c.dests[0].c == d {
+			c.dests = append(c.dests[:0], c.dests[1:]...)
+		}
 	}
 	for f := Down; f < NoFace; f++ {
 		if n := g.live(pos.Side(f)); n != nil {
 			g.scheduleAround(n)
 		}
 	}
-}
-
-// removeSourceOfLeaving drops c from the lists without touching c's own counts.
-func (c *Component) removeSourceOfLeaving(from *Component) {
-	is := func(s *source) bool { return s.c == from }
-	c.sources = keepSources(c.sources, is)
-	c.side = keepSources(c.side, is)
-}
-
-// keepSources removes the entries drop says.
-func keepSources(list []source, drop func(*source) bool) []source {
-	kept := list[:0]
-	for i := range list {
-		if !drop(&list[i]) {
-			kept = append(kept, list[i])
-		}
-	}
-	clear(list[len(kept):])
-	return kept
+	c.forgetSources()
 }
 
 // scheduleAround queues d and what stands where each of its sources is recorded.
@@ -466,7 +454,7 @@ func (g *System) insert(pos Pos, c *Component) {
 		}
 		delete(g.all, pos)
 		g.dropOrder(old)
-		// It stays in the dests of what fed it; marked, those skip it (EachDest).
+		old.forgetSources()
 		old.removed = true
 	}
 	g.all[pos] = c
