@@ -1205,8 +1205,15 @@ func (c *Component) allowWire(g *System, t *tracking, direct *bool) bool {
 // and EachDest give it.
 type Link struct {
 	// Pos is the other end's position: the source's for EachSource, the fed component's for
-	// EachDest.
+	// EachDest. For EachSource it is where the source part is now, which is not always Entry.
 	Pos Pos
+	// Entry is the position the fed component's entry for the source names. It is the
+	// source's own position, except for an entry BDS handed on to another source: as power is
+	// carried along rails, a rail's entry takes the component the search began at but keeps
+	// the position of the entry it copies, so a part fed that way can hold an entry naming a
+	// place (a torch since broken, say) whose power really comes from another source (Pos).
+	// Such an entry has no path of its own from Pos.
+	Entry Pos
 	// Strength is the strength that reaches the fed component: the source's strength less
 	// Loss, at least 0.
 	Strength int32
@@ -1232,14 +1239,15 @@ func (c *Component) EachSource(fn func(l Link)) {
 	for side, list := range [2][]source{c.sources, c.side} {
 		for i := range list {
 			if s := &list[i]; s.c != nil && !s.c.removed {
-				fn(Link{Pos: s.pos, Strength: max(int32(s.c.Strength())-s.damping, 0), Loss: s.damping, Face: s.face, Side: side == 1, Carried: c.carried(s)})
+				fn(Link{Pos: s.c.pos, Entry: s.pos, Strength: max(int32(s.c.Strength())-s.damping, 0), Loss: s.damping, Face: s.face, Side: side == 1, Carried: c.carried(s)})
 			}
 		}
 	}
 }
 
 // SourceLoss is the least strength lost on the way from the source at pos to the component
-// (Link.Loss), and false when the component has no such source. Runs: as EachSource.
+// (Link.Loss), and false when the component has no such source. pos is matched against the
+// entry's position (Link.Entry). Runs: as EachSource.
 func (c *Component) SourceLoss(pos Pos) (int32, bool) {
 	loss, found := int32(0), false
 	for _, list := range [2][]source{c.sources, c.side} {
@@ -1264,7 +1272,7 @@ func (c *Component) EachDest(fn func(l Link)) {
 		for side, list := range [2][]source{d.c.sources, d.c.side} {
 			for i := range list {
 				if s := &list[i]; s.c == c {
-					fn(Link{Pos: d.c.pos, Strength: max(int32(c.Strength())-s.damping, 0), Loss: s.damping, Face: s.face, Side: side == 1, Carried: d.c.carried(s)})
+					fn(Link{Pos: d.c.pos, Entry: s.pos, Strength: max(int32(c.Strength())-s.damping, 0), Loss: s.damping, Face: s.face, Side: side == 1, Carried: d.c.carried(s)})
 				}
 			}
 		}

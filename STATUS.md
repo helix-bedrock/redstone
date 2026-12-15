@@ -1,6 +1,6 @@
 # Status
 
-## Status as of 2026-11-19
+## Status as of 2026-12-14
 
 Written from BDS 1.26.60's code and not fully tested. Basic wire, repeaters, torches, lamps and comparators have been tried in game through Helix; nothing has been compared with BDS side by side.
 
@@ -19,3 +19,5 @@ A piston is a consumer with one blocked face (`SetBlockedFace`).
 **Also here:** comparators restored from their saved output (`LoadSignal`), `SignalTick` for block
 actors that read on BDS's ticks, and `Merge` and `SplitOff` to move circuits between Systems without
 rebuilding them. Removal queues what BDS 1.26.60 queues.
+
+**Inspecting:** `EachSource` and `EachDest` give each link's source part (`Link.Pos`) and the place its entry names (`Link.Entry`); they differ for an entry BDS handed on to another source as power was carried along rails.
