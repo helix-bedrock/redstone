@@ -1151,3 +1151,42 @@ func (c *Component) allowWire(g *System, t *tracking, direct *bool) bool {
 	*direct = true
 	return true
 }
+
+// EachSource calls fn for each source feeding the component, as the graph keeps them: the
+// source's position (the part the power starts from, such as a lever or a repeater, not the
+// wire in between), the strength that reaches this component (the source's strength less
+// the loss on the way, at least 0), the face the power enters this component by, and side
+// for a side input of a repeater or comparator. A source is not always next to the
+// component: the graph links every part a signal reaches, wire and powered blocks
+// included, to the part it started from. A component that reaches itself (a comparator
+// whose output wire runs back into its side) lists itself. Components taken out of the
+// graph are skipped. Runs: where the System's other calls run, not during an evaluation.
+func (c *Component) EachSource(fn func(pos Pos, strength int32, face Face, side bool)) {
+	for side, list := range [2][]source{c.sources, c.side} {
+		for i := range list {
+			if s := &list[i]; s.c != nil && !s.c.removed {
+				fn(s.pos, max(int32(s.c.Strength())-s.damping, 0), s.face, side == 1)
+			}
+		}
+	}
+}
+
+// EachDest calls fn for each component this one feeds: its position, the strength that
+// reaches it from this component, the face it enters by, and side for a side input. These
+// are every component the signal reaches, wire and powered blocks included, not only the
+// ones next to it. A component taken out of the graph stays in the dests of what fed it
+// (removeNow does not drop it there); it is skipped. Runs: as EachSource.
+func (c *Component) EachDest(fn func(pos Pos, strength int32, face Face, side bool)) {
+	for _, d := range c.dests {
+		if d.c == nil || d.c.removed {
+			continue
+		}
+		for side, list := range [2][]source{d.c.sources, d.c.side} {
+			for i := range list {
+				if s := &list[i]; s.c == c {
+					fn(d.c.pos, max(int32(c.Strength())-s.damping, 0), s.face, side == 1)
+				}
+			}
+		}
+	}
+}

@@ -466,6 +466,8 @@ func (g *System) insert(pos Pos, c *Component) {
 		}
 		delete(g.all, pos)
 		g.dropOrder(old)
+		// It stays in the dests of what fed it; marked, those skip it (EachDest).
+		old.removed = true
 	}
 	g.all[pos] = c
 	g.order = append(g.order, c)
