@@ -146,6 +146,10 @@ func (c *Component) SetAttach(on bool) { c.attach = on }
 // SetAllowUp lets wire run up past this component.
 func (c *Component) SetAllowUp(on bool) { c.allowUp = on }
 
+// SetAllowDown sets whether wire standing on this block may run down to wire one level
+// lower beside it. On by default; BDS turns it off for the hopper only.
+func (c *Component) SetAllowDown(on bool) { c.allowDown = on }
+
 // SetAnyDirection lets wire connect to this component from any side.
 func (c *Component) SetAnyDirection(on bool) { c.anyDirection = on }
 
