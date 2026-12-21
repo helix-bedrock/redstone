@@ -3,6 +3,9 @@ package redstone
 // maxPower is the strongest signal.
 const maxPower = 15
 
+// allFaces is every face, one bit each.
+const allFaces = 1<<NoFace - 1
+
 // Phases a component evaluates in. They run cache, producer, other, lock.
 const (
 	phaseCache uint8 = 1 << iota
@@ -103,6 +106,8 @@ type Component struct {
 func newComponent(k Kind, rules *Rules) *Component {
 	c := &Component{rules: rules, kind: k, first: true, dir: NoFace, allowDown: true}
 	switch k {
+	case KindProducer:
+		c.allowed = allFaces
 	case KindPowered:
 		c.conducts = true
 	case KindConsumer:
@@ -160,7 +165,8 @@ func (c *Component) SetIgnoreFirst(on bool) { c.ignoreFirst = on }
 // front does.
 func (c *Component) SetBlockedFace(f Face) { c.blocked, c.hasBlocked = f, true }
 
-// SetAllowedFaces limits a directional producer to these faces, one bit each.
+// SetAllowedFaces limits a directional producer to these faces, one bit each; none closes
+// it on every side. A producer starts with all of them open.
 func (c *Component) SetAllowedFaces(faces uint8) { c.allowed = faces }
 
 // SetSideInput makes a consumer look at where wire reaches it from.
@@ -1111,7 +1117,7 @@ func (c *Component) allowConnection(g *System, t *tracking, direct *bool) bool {
 		}
 		return t.current.kind != KindPowered
 	case KindProducer:
-		if t.current.face != NoFace && c.allowed != 0 && c.allowed&(1<<t.current.face) == 0 {
+		if t.current.face != NoFace && c.allowed&(1<<t.current.face) == 0 {
 			return false
 		}
 		return c.attach || t.current.kind != KindPowered
