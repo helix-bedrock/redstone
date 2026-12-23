@@ -31,6 +31,14 @@ go test ./...
 | `system.go` | The graph: adding, removing, finding paths, evaluating in phases |
 | `record.go` | The off-by-default record of what changed in the last evaluation, for debug tools |
 
+## No hard-coded values (strict)
+
+No raw strings, keys, IDs or numbers for things that have a name: use typed values, or one named
+constant in the package that owns them. Values belong to their type as fields and methods, come from
+the game data or a rule, and have one source; no copied code and no special cases. What a server
+owner may want to change goes in the config. Never add a new one, fix what you touch. Full rule:
+"No hard-coded values" in `../.github/AGENT_RULES.md`.
+
 ## Where this differs from BDS on purpose
 
 BDS keeps its chunks' components in a hash map and evaluates them in that map's
