@@ -1159,8 +1159,11 @@ func (c *Component) allowTorch(t *tracking) bool {
 			return false
 		}
 	}
-	return c.dir != Down || f != Down
+	return c.passes(f)
 }
+
+// passes is whether a torch gives power out by the face f: not down from one that hangs down.
+func (c *Component) passes(f Face) bool { return c.dir != Down || f != Down }
 
 // allowWire is where wire may run on to.
 func (c *Component) allowWire(g *System, t *tracking, direct *bool) bool {

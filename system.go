@@ -185,6 +185,48 @@ func (g *System) Strength(pos Pos) int16 {
 	return -1
 }
 
+// PowerAt returns the power of the redstone at pos and around it, 0 to 15, for something that is
+// no part of the graph, such as an entity. As BDS works it out, that is the strongest of the
+// component at pos and of those on its six sides that would power a consumer there. It changes
+// nothing, so it may run on several cores at once while no other method does.
+func (g *System) PowerAt(pos Pos) int32 {
+	best := max(0, int32(g.Strength(pos)))
+	at := slot{pos: pos, kind: KindConsumer}
+	for _, f := range [...]Face{Down, Up, North, South, West, East} {
+		n := g.live(pos.Side(f))
+		if n == nil || int32(n.Strength()) <= best {
+			continue
+		}
+		if at.c == nil {
+			at.c = newComponent(KindConsumer, g.rules)
+		}
+		at.face = f.Opposite()
+		if g.wouldPower(n, at) {
+			best = int32(n.Strength())
+		}
+	}
+	return best
+}
+
+// wouldPower is whether the component from would power the consumer at, which is not in the graph.
+func (g *System) wouldPower(from *Component, at slot) bool {
+	if from.kind == KindTorch {
+		// allowTorch keeps what the torch stands on as a source of the torch; only its answer counts here.
+		return from.passes(at.face)
+	}
+	direct := true
+	t := tracking{current: at, origin: at, nearest: at, second: at, direct: direct}
+	t.nearest.pos = at.pos.Side(at.face.Opposite())
+	if from.allowConnection(g, &t, &direct) {
+		return true
+	}
+	if from.kind.group() != KindWire {
+		return false
+	}
+	near := t.nearest.pos
+	return g.dotOrLine(near, near.X-at.pos.X, near.Z-at.pos.Z)
+}
+
 // Create makes a component of kind k at pos with direction dir, or returns the
 // one already there of that kind. It joins the graph at the next
 // UpdateDependencies. While locked it only looks.

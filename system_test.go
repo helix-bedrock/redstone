@@ -388,3 +388,35 @@ func TestRecordChanges(t *testing.T) {
 		t.Fatal("recording still on after Record(0)")
 	}
 }
+
+// TestPowerAt asks for the power where an entity stands: on and beside wire, beside a producer,
+// behind and before a repeater.
+func TestPowerAt(t *testing.T) {
+	g, w := New(), newTestWorld()
+	lever(g, Pos{0, 0, 0}, true)
+	for x := int32(1); x <= 4; x++ {
+		g.Create(Pos{x, 0, 0}, KindWire, Down)
+	}
+	lever(g, Pos{0, 0, 9}, true)
+	g.Create(Pos{1, 0, 9}, KindRepeater, West)
+	run(g, w, 4)
+	for _, c := range []struct {
+		name string
+		pos  Pos
+		want int32
+	}{
+		{"on the wire", Pos{2, 0, 0}, 14},
+		{"on the last wire", Pos{4, 0, 0}, 12},
+		{"at the end of the wire", Pos{5, 0, 0}, 12},
+		{"beside the wire", Pos{3, 0, 1}, 0},
+		{"over the wire", Pos{3, 1, 0}, 0},
+		{"beside the lever", Pos{0, 0, 1}, 15},
+		{"before the repeater", Pos{2, 0, 9}, 15},
+		{"beside the repeater", Pos{1, 0, 10}, 0},
+		{"far off", Pos{40, 0, 40}, 0},
+	} {
+		if got := g.PowerAt(c.pos); got != c.want {
+			t.Errorf("%s: power %d, want %d", c.name, got, c.want)
+		}
+	}
+}
