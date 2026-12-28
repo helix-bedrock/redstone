@@ -3,12 +3,8 @@ package redstone
 // maxPower is the strongest signal.
 const maxPower = 15
 
-// A torch flips until its count reaches burnOutFlips, then stops. The count stops
-// at burnOutLimit, where the torch stays burnt out until a neighbour changes.
-const (
-	burnOutFlips = 16
-	burnOutLimit = 33
-)
+// allFaces is every face, one bit each.
+const allFaces = 1<<NoFace - 1
 
 // Phases a component evaluates in. They run cache, producer, other, lock.
 const (
@@ -30,6 +26,8 @@ type source struct {
 	// data is a rule's own mark: from the back for a repeater, reached through
 	// another consumer for a consumer.
 	data bool
+	// reach is what a rail makes of this source: how many more rails it carries on to.
+	reach int32
 }
 
 // dest is a component fed by another, counted per source entry.
@@ -40,6 +38,8 @@ type dest struct {
 
 // Component is one part of a circuit, at one position.
 type Component struct {
+	// rules are the numbers of the System it is in.
+	rules              *Rules
 	kind               Kind
 	pos                Pos
 	chunk              Pos
@@ -60,6 +60,9 @@ type Component struct {
 	attach    bool
 	stopPower bool
 	allowed   uint8
+	// blocked is the face a consumer takes nothing on, if hasBlocked.
+	blocked    Face
+	hasBlocked bool
 
 	// Consumer. directlyPowered is whether the last evaluation's winner was
 	// direct, sideInput a consumer that checks where wire comes from, viaDirect
@@ -69,6 +72,13 @@ type Component struct {
 
 	// Powered block.
 	promoted, conducts bool
+
+	// Rail. railGroup is which rails it joins: powered rails only carry to powered
+	// rails, activator rails to activator rails.
+	railGroup int32
+
+	// role is the role the engine set (SetRole), RoleNone for the kind's own.
+	role Role
 
 	// Wire.
 	cached int32
@@ -93,9 +103,11 @@ type Component struct {
 }
 
 // newComponent makes a component of kind k with what every kind starts with.
-func newComponent(k Kind) *Component {
-	c := &Component{kind: k, first: true, dir: NoFace, allowDown: true}
+func newComponent(k Kind, rules *Rules) *Component {
+	c := &Component{rules: rules, kind: k, first: true, dir: NoFace, allowDown: true}
 	switch k {
+	case KindProducer:
+		c.allowed = allFaces
 	case KindPowered:
 		c.conducts = true
 	case KindConsumer:
@@ -114,6 +126,19 @@ func newComponent(k Kind) *Component {
 // Kind returns what the component is.
 func (c *Component) Kind() Kind { return c.kind }
 
+// Role returns the part the component plays in its circuit: the one SetRole set, or else
+// its kind's (Kind.Role). It is a description only: no circuit rule reads it.
+func (c *Component) Role() Role {
+	if c.role != RoleNone {
+		return c.role
+	}
+	return c.kind.Role()
+}
+
+// SetRole sets the part the component plays, for a block whose role is not its kind's:
+// RoleNone gives it its kind's again. It changes nothing the circuit does.
+func (c *Component) SetRole(r Role) { c.role = r }
+
 // Pos returns where the component is.
 func (c *Component) Pos() Pos { return c.pos }
 
@@ -126,13 +151,22 @@ func (c *Component) SetAttach(on bool) { c.attach = on }
 // SetAllowUp lets wire run up past this component.
 func (c *Component) SetAllowUp(on bool) { c.allowUp = on }
 
+// SetAllowDown sets whether wire standing on this block may run down to wire one level
+// lower beside it. On by default; BDS turns it off for the hopper only.
+func (c *Component) SetAllowDown(on bool) { c.allowDown = on }
+
 // SetAnyDirection lets wire connect to this component from any side.
 func (c *Component) SetAnyDirection(on bool) { c.anyDirection = on }
 
 // SetIgnoreFirst skips the first report, for blocks that keep their saved state.
 func (c *Component) SetIgnoreFirst(on bool) { c.ignoreFirst = on }
 
-// SetAllowedFaces limits a directional producer to these faces, one bit each.
+// SetBlockedFace stops a consumer taking signal arriving on this face, as a piston's
+// front does.
+func (c *Component) SetBlockedFace(f Face) { c.blocked, c.hasBlocked = f, true }
+
+// SetAllowedFaces limits a directional producer to these faces, one bit each; none closes
+// it on every side. A producer starts with all of them open.
 func (c *Component) SetAllowedFaces(faces uint8) { c.allowed = faces }
 
 // SetSideInput makes a consumer look at where wire reaches it from.
@@ -143,6 +177,9 @@ func (c *Component) SetFromCapacitor(on bool) { c.fromCapacitor = on }
 
 // SetHalfPulse makes a consumer see a torch's half pulse as its real strength.
 func (c *Component) SetHalfPulse(on bool) { c.halfPulse = on }
+
+// SetRailGroup sets which rails a rail joins.
+func (c *Component) SetRailGroup(group int32) { c.railGroup = group }
 
 // SetDelay sets a repeater's delay in redstone ticks minus one, 0 to 3.
 func (c *Component) SetDelay(delay int32) { c.delay = max(0, min(delay, 3)) }
@@ -161,7 +198,7 @@ func (c *Component) ResetBurnOut() {
 }
 
 // BurntOut reports whether the torch has flipped enough to burn out.
-func (c *Component) BurntOut() bool { return c.burn >= burnOutFlips }
+func (c *Component) BurntOut() bool { return c.burn >= c.rules.BurnOutFlips }
 
 // SetSubtract sets a comparator's mode.
 func (c *Component) SetSubtract(on bool) { c.subtract = on }
@@ -170,6 +207,13 @@ func (c *Component) SetSubtract(on bool) { c.subtract = on }
 // for none, and has it read its sources from now on.
 func (c *Component) SetRearSignal(signal int32) {
 	c.rear, c.dirty = max(signal, -1), true
+}
+
+// LoadSignal restores a comparator's output from what its block saved, so loading
+// it changes nothing until its inputs say so.
+func (c *Component) LoadSignal(signal int32) {
+	c.previous, c.strength = int16(signal), int16(signal) //nolint:gosec // at most maxPower
+	c.next, c.rear = signal, signal
 }
 
 // Strength returns the component's strength, which depends on its kind.
@@ -192,12 +236,12 @@ func (c *Component) Strength() int16 {
 
 // SetStrength sets what a producer gives out, or a plain component's strength.
 func (c *Component) SetStrength(strength int32) {
-	switch {
-	case c.kind == KindPulse:
+	switch c.kind {
+	case KindPulse:
 		c.next, c.pulseOn = strength, strength != 0
-	case c.kind == KindRepeater:
+	case KindRepeater:
 		c.setRepeater(strength != 0)
-	case c.kind == KindComparator || c.kind == KindProducer || c.kind == KindTorch:
+	case KindComparator, KindProducer, KindTorch:
 		c.next = strength
 		if c.first {
 			c.strength = int16(strength) //nolint:gosec // strengths are small
@@ -296,7 +340,7 @@ func (c *Component) evaluate() bool {
 		return on
 	case KindTorch:
 		c.on, c.half = c.nextOn, c.nextHalf
-		if c.chain != nil && !c.burned && c.burn < burnOutLimit {
+		if c.chain != nil && !c.burned && c.burn < c.rules.BurnOutLimit {
 			c.burn++
 		}
 		return c.changed
@@ -304,8 +348,24 @@ func (c *Component) evaluate() bool {
 		return c.evaluateRepeater()
 	case KindComparator:
 		return c.evaluateComparator()
+	case KindRail:
+		return c.evaluateRail()
 	}
 	return false
+}
+
+// evaluateRail takes the longest reach of a source that is on. Its strength is that
+// reach, not a redstone strength.
+func (c *Component) evaluateRail() bool {
+	previous := c.strength
+	c.strength = 0
+	for i := range c.sources {
+		s := &c.sources[i]
+		if s.reach > int32(c.strength) && int32(s.c.Strength()) > s.damping {
+			c.strength = int16(s.reach) //nolint:gosec // at most RailReach
+		}
+	}
+	return c.strength != previous
 }
 
 // evaluateConsumer takes the strongest source. A half pulse counts as full
@@ -329,20 +389,30 @@ func (c *Component) evaluateConsumer() bool {
 	return c.first || changed
 }
 
-// checkLock locks a repeater with a side input on, stopping its delay line.
+// checkLock locks a repeater with a side input on, stopping its delay line. A repeater
+// whose lock changed reports to the engine, which shows the lock on the block (BDS 1.26.70
+// keeps it in the repeater's locked state).
 func (c *Component) checkLock() {
 	if c.kind != KindRepeater {
 		return
 	}
+	was := c.locked
 	c.locked = false
 	for i := range c.side {
 		if int32(c.side[i].c.Strength()) > c.side[i].damping {
 			c.locked = true
 			c.inputs[1], c.inputs[2], c.inputs[3] = c.inputs[0], c.inputs[0], c.inputs[0]
-			return
+			break
 		}
 	}
+	if c.locked != was {
+		c.needsUpdate = true
+	}
 }
+
+// Locked reports whether a repeater is locked by a side input. It is false for every
+// other kind.
+func (c *Component) Locked() bool { return c.kind == KindRepeater && c.locked }
 
 // cacheRepeater reads the input and counts how long it has been flipping, so
 // pulses shorter than the delay get stretched.
@@ -486,13 +556,13 @@ func (c *Component) cacheTorch() {
 	best, looped := c.strongestSource()
 	var next, half, stop bool
 	if looped {
-		if !c.burned && c.burn < burnOutLimit {
+		if !c.burned && c.burn < c.rules.BurnOutLimit {
 			c.burn++
 		}
-		if c.burn < burnOutFlips {
+		if c.burn < c.rules.BurnOutFlips {
 			next, half = !c.on, true
 		} else {
-			half, stop = c.burn == burnOutFlips, c.burn >= burnOutLimit
+			half, stop = c.burn == c.rules.BurnOutFlips, c.burn >= c.rules.BurnOutLimit
 		}
 	} else {
 		c.burn, c.burned = 0, false
@@ -662,7 +732,7 @@ func (c *Component) findRing(g *System) bool {
 			last.chain = first
 			for k := 0; k+1 < len(ring); k++ {
 				ring[k].chain = ring[k+1]
-				last.burn = burnOutFlips
+				last.burn = c.rules.BurnOutFlips
 			}
 		}
 		found = true
@@ -690,11 +760,70 @@ func (c *Component) addSource(t *tracking, damping *int32, direct *bool) bool {
 		c.addToRepeater(t, damping, direct)
 	case KindComparator:
 		c.addToComparator(t, damping, direct)
+	case KindRail:
+		return c.addToRail(t, damping, direct)
 	}
 	return false
 }
 
+// addToRail is BDS's rail transporter. Power from anything else starts a new reach;
+// power along the rails is what the rail before had, one shorter, still read from the
+// component the search began at. The search goes on along the rails only when the rail
+// ends up with more entries than it had: an entry that took the place of an older one
+// from the same component and side does not count, so a second, longer path from one
+// source to a rail already lit by it stops one rail on.
+func (c *Component) addToRail(t *tracking, damping *int32, direct *bool) bool {
+	if !*direct {
+		return false
+	}
+	if t.nearest.kind != KindRail {
+		added, _ := c.addRailSource(source{
+			c: t.origin.c, damping: max(*damping, 1) - 1, pos: t.origin.pos, face: t.current.face, direct: true, reach: c.rules.RailReach,
+		})
+		return added
+	}
+	grew := false
+	for _, s := range t.nearest.c.sources {
+		if s.reach < 2 {
+			continue
+		}
+		if _, more := c.addRailSource(source{
+			c: t.origin.c, damping: max(s.damping, 0), pos: s.pos, face: t.current.face, direct: true, reach: s.reach - 1,
+		}); more {
+			grew = true
+		}
+	}
+	return grew
+}
+
+// addRailSource adds s unless the rail has it already, and reports whether it did and
+// whether the rail has one entry more for it. As every component does in BDS, an entry from
+// the same component on the same side is replaced.
+func (c *Component) addRailSource(s source) (added, grew bool) {
+	if s.c == nil {
+		return false, false
+	}
+	for i := range c.sources {
+		o := &c.sources[i]
+		if o.pos == s.pos && o.reach == s.reach && o.damping == s.damping {
+			return false, false
+		}
+	}
+	for i := range c.sources {
+		if o := &c.sources[i]; o.c == s.c && o.face == s.face {
+			*o = s
+			return true, false
+		}
+	}
+	c.sources = append(c.sources, s)
+	s.c.addDest(c)
+	return true, true
+}
+
 func (c *Component) addToConsumer(t *tracking, damping *int32, direct *bool) bool {
+	if c.hasBlocked {
+		return c.addToPiston(t, damping, direct)
+	}
 	kind := t.nearest.kind
 	was := *direct
 	*direct = false
@@ -728,6 +857,28 @@ func (c *Component) addToConsumer(t *tracking, damping *int32, direct *bool) boo
 	}
 	added := c.track(t, *damping, *direct, kind == KindConsumer, false)
 	return added && *direct
+}
+
+// addToPiston is BDS's piston consumer. It takes nothing on its blocked face, nothing
+// from a capacitor pointing at it and nothing from a block that is not strongly powered.
+// What it takes keeps whether it was strong, which is how a torch on a powered piston
+// turns off, and the search never goes on through a piston.
+func (c *Component) addToPiston(t *tracking, damping *int32, direct *bool) bool {
+	if t.current.face == c.blocked {
+		return false
+	}
+	switch t.nearest.kind {
+	case KindCapacitor:
+		if t.nearest.c.dir == t.current.face {
+			return false
+		}
+	case KindPowered:
+		if !*direct {
+			return false
+		}
+	}
+	c.track(t, *damping, *direct, t.current.face == c.blocked.Opposite(), false)
+	return false
 }
 
 func (c *Component) addToPowered(t *tracking, damping *int32, direct *bool) bool {
@@ -911,6 +1062,27 @@ func (c *Component) dropSources(list []source, drop func(*source) bool) []source
 	return kept
 }
 
+// hasSourceAny reports whether from feeds the component, in either list.
+func (c *Component) hasSourceAny(from *Component) bool {
+	if c.hasSource(from) {
+		return true
+	}
+	for i := range c.side {
+		if c.side[i].c == from {
+			return true
+		}
+	}
+	return false
+}
+
+// forgetSources drops every entry of a component leaving the graph, so it leaves the dests of
+// what fed it, as BDS's component does when it is destroyed.
+func (c *Component) forgetSources() {
+	all := func(*source) bool { return true }
+	c.sources = c.dropSources(c.sources, all)
+	c.side = c.dropSources(c.side, all)
+}
+
 // hasSource reports whether from feeds the component.
 func (c *Component) hasSource(from *Component) bool {
 	for i := range c.sources {
@@ -945,7 +1117,7 @@ func (c *Component) allowConnection(g *System, t *tracking, direct *bool) bool {
 		}
 		return t.current.kind != KindPowered
 	case KindProducer:
-		if t.current.face != NoFace && c.allowed != 0 && c.allowed&(1<<t.current.face) == 0 {
+		if t.current.face != NoFace && c.allowed&(1<<t.current.face) == 0 {
 			return false
 		}
 		return c.attach || t.current.kind != KindPowered
@@ -955,8 +1127,24 @@ func (c *Component) allowConnection(g *System, t *tracking, direct *bool) bool {
 		return c.allowTorch(t)
 	case KindWire:
 		return c.allowWire(g, t, direct)
+	case KindRail:
+		return t.current.kind == KindRail && c.railJoins(t.current.c, t.current.face)
 	}
 	return true
+}
+
+// railJoins is whether the rail c passes power on to the rail o that lies on its face f (on
+// the same level, or one up or down for a slope): o is the same kind of rail (powered rails
+// only carry to powered rails, activator rails to activator rails), runs the same way, and
+// lies along that way.
+func (c *Component) railJoins(o *Component, f Face) bool {
+	return o.kind == KindRail && o.railGroup == c.railGroup && o.dir == c.dir && (f == c.dir || f == c.dir.Opposite())
+}
+
+// carried is whether the source is one a rail holds only because the rail before it passed
+// the power on, not one that powers the rail itself.
+func (c *Component) carried(s *source) bool {
+	return c.kind == KindRail && s.reach < c.rules.RailReach
 }
 
 // allowTorch also records what the torch stands on as feeding the torch, so it
@@ -971,8 +1159,11 @@ func (c *Component) allowTorch(t *tracking) bool {
 			return false
 		}
 	}
-	return c.dir != Down || f != Down
+	return c.passes(f)
 }
+
+// passes is whether a torch gives power out by the face f: not down from one that hangs down.
+func (c *Component) passes(f Face) bool { return c.dir != Down || f != Down }
 
 // allowWire is where wire may run on to.
 func (c *Component) allowWire(g *System, t *tracking, direct *bool) bool {
@@ -1021,4 +1212,82 @@ func (c *Component) allowWire(g *System, t *tracking, direct *bool) bool {
 	}
 	*direct = true
 	return true
+}
+
+// Link is one link of the graph between a source and a component it feeds, as EachSource
+// and EachDest give it.
+type Link struct {
+	// Pos is the other end's position: the source's for EachSource, the fed component's for
+	// EachDest. For EachSource it is where the source part is now, which is not always Entry.
+	Pos Pos
+	// Entry is the position the fed component's entry for the source names. It is the
+	// source's own position, except for an entry BDS handed on to another source: as power is
+	// carried along rails, a rail's entry takes the component the search began at but keeps
+	// the position of the entry it copies, so a part fed that way can hold an entry naming a
+	// place (a torch since broken, say) whose power really comes from another source (Pos).
+	// Such an entry has no path of its own from Pos.
+	Entry Pos
+	// Strength is the strength that reaches the fed component: the source's strength less
+	// Loss, at least 0.
+	Strength int32
+	// Loss is how much strength is lost on the way, a step for each wire after the first.
+	Loss int32
+	// Face is the face the power enters the fed component by.
+	Face Face
+	// Side is a side input of a repeater or comparator.
+	Side bool
+	// Carried is a source a rail holds only because the rails before it passed the power on
+	// (System.EachRailAlong finds the rails that take it directly).
+	Carried bool
+}
+
+// EachSource calls fn for each source feeding the component, as the graph keeps them (see
+// Link). A source is the part the power starts from, such as a lever or a repeater, not the
+// wire in between, and is not always next to the component: the graph links every part a
+// signal reaches, wire and powered blocks included, to the part it started from. A
+// component that reaches itself (a comparator whose output wire runs back into its side)
+// lists itself. Components taken out of the graph are skipped. Runs: where the System's
+// other calls run, not during an evaluation.
+func (c *Component) EachSource(fn func(l Link)) {
+	for side, list := range [2][]source{c.sources, c.side} {
+		for i := range list {
+			if s := &list[i]; s.c != nil && !s.c.removed {
+				fn(Link{Pos: s.c.pos, Entry: s.pos, Strength: max(int32(s.c.Strength())-s.damping, 0), Loss: s.damping, Face: s.face, Side: side == 1, Carried: c.carried(s)})
+			}
+		}
+	}
+}
+
+// SourceLoss is the least strength lost on the way from the source at pos to the component
+// (Link.Loss), and false when the component has no such source. pos is matched against the
+// entry's position (Link.Entry). Runs: as EachSource.
+func (c *Component) SourceLoss(pos Pos) (int32, bool) {
+	loss, found := int32(0), false
+	for _, list := range [2][]source{c.sources, c.side} {
+		for i := range list {
+			if s := &list[i]; s.pos == pos && s.c != nil && !s.c.removed && (!found || s.damping < loss) {
+				loss, found = s.damping, true
+			}
+		}
+	}
+	return loss, found
+}
+
+// EachDest calls fn for each component this one feeds (see Link; Pos is the fed
+// component's). These are every component the signal reaches, wire and powered blocks
+// included, not only the ones next to it. A component taken out of the graph leaves the dests
+// of what fed it; one marked for removal and not yet out is skipped. Runs: as EachSource.
+func (c *Component) EachDest(fn func(l Link)) {
+	for _, d := range c.dests {
+		if d.c == nil || d.c.removed {
+			continue
+		}
+		for side, list := range [2][]source{d.c.sources, d.c.side} {
+			for i := range list {
+				if s := &list[i]; s.c == c {
+					fn(Link{Pos: d.c.pos, Entry: s.pos, Strength: max(int32(c.Strength())-s.damping, 0), Loss: s.damping, Face: s.face, Side: side == 1, Carried: d.c.carried(s)})
+				}
+			}
+		}
+	}
 }

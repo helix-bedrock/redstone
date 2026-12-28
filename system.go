@@ -1,14 +1,35 @@
 package redstone
 
+import (
+	"cmp"
+	"slices"
+)
+
 // DefaultInterval is how many game ticks pass between evaluations, BDS's value.
 const DefaultInterval = 2
 
-// loadRadius is how far around a chunk everything must be loaded for its
-// components to evaluate.
-const loadRadius = 32
+// Rules are the numbers circuits run by. [DefaultRules] gives BDS's; anything else
+// stops being vanilla, on purpose.
+type Rules struct {
+	// SignalReach is how far a signal may travel, in blocks of wire. A signal is
+	// used up after 15 whatever this says, so more than 15 changes nothing there.
+	SignalReach int32
+	// BurnOutFlips is how many flips a torch makes before it stops.
+	BurnOutFlips int32
+	// BurnOutLimit is where that count stops, and the torch stays burnt out until a
+	// neighbour changes.
+	BurnOutLimit int32
+	// RailReach is how far rails carry the power of one source, counting the first.
+	RailReach int32
+	// LoadRadius is how many blocks around a chunk must be loaded for its components
+	// to evaluate.
+	LoadRadius int32
+}
 
-// maxDamping is how far a signal may travel.
-const maxDamping = 15
+// DefaultRules returns BDS's numbers.
+func DefaultRules() Rules {
+	return Rules{SignalReach: 15, BurnOutFlips: 16, BurnOutLimit: 33, RailReach: 9, LoadRadius: 32}
+}
 
 // sides are the four horizontal faces in BDS's order.
 var sides = [...]Face{North, South, West, East}
@@ -64,6 +85,9 @@ type System struct {
 	// at any time.
 	Interval int
 
+	// rules is shared with every component here, so changing it reaches them all.
+	rules *Rules
+
 	locked    bool
 	counter   int
 	evaluated bool
@@ -73,7 +97,7 @@ type System struct {
 	chunks   []*chunkList
 	byChunk  map[Pos]*chunkList
 	relation map[Pos][]related
-	waiting  map[Pos][]Pos
+	waiting  map[Pos]*waitList
 
 	adds     []pending
 	updates  []pending
@@ -81,16 +105,34 @@ type System struct {
 	removals []pending
 
 	queue []tracking
+
+	// islands are the circuits that share nothing, for EvaluateParallel; stale is set
+	// when the graph changed since they were found. islandFn evaluates one.
+	islands  []island
+	stale    bool
+	islandFn func(i int)
+
+	// rec is the record of the last evaluation's changes, off unless Record turned it on.
+	rec recorder
 }
 
 // New returns an empty System.
 func New() *System {
+	rules := DefaultRules()
 	return &System{
-		Interval: DefaultInterval, counter: DefaultInterval,
+		Interval: DefaultInterval, counter: DefaultInterval, rules: &rules,
 		all: map[Pos]*Component{}, byChunk: map[Pos]*chunkList{},
-		relation: map[Pos][]related{}, waiting: map[Pos][]Pos{}, updating: map[Pos]bool{},
+		relation: map[Pos][]related{}, waiting: map[Pos]*waitList{}, updating: map[Pos]bool{},
 	}
 }
+
+// Rules returns the numbers this System runs by.
+func (g *System) Rules() Rules { return *g.rules }
+
+// SetRules changes the numbers this System runs by, from the next thing that reads
+// one. Paths already found keep the reach they were found with until they are worked
+// out again.
+func (g *System) SetRules(r Rules) { *g.rules = r }
 
 // Lock stops components being created or removed while locked. An engine holds
 // it while it sets a block because of the circuit, so setting that block does
@@ -143,6 +185,48 @@ func (g *System) Strength(pos Pos) int16 {
 	return -1
 }
 
+// PowerAt returns the power of the redstone at pos and around it, 0 to 15, for something that is
+// no part of the graph, such as an entity. As BDS works it out, that is the strongest of the
+// component at pos and of those on its six sides that would power a consumer there. It changes
+// nothing, so it may run on several cores at once while no other method does.
+func (g *System) PowerAt(pos Pos) int32 {
+	best := max(0, int32(g.Strength(pos)))
+	at := slot{pos: pos, kind: KindConsumer}
+	for _, f := range [...]Face{Down, Up, North, South, West, East} {
+		n := g.live(pos.Side(f))
+		if n == nil || int32(n.Strength()) <= best {
+			continue
+		}
+		if at.c == nil {
+			at.c = newComponent(KindConsumer, g.rules)
+		}
+		at.face = f.Opposite()
+		if g.wouldPower(n, at) {
+			best = int32(n.Strength())
+		}
+	}
+	return best
+}
+
+// wouldPower is whether the component from would power the consumer at, which is not in the graph.
+func (g *System) wouldPower(from *Component, at slot) bool {
+	if from.kind == KindTorch {
+		// allowTorch keeps what the torch stands on as a source of the torch; only its answer counts here.
+		return from.passes(at.face)
+	}
+	direct := true
+	t := tracking{current: at, origin: at, nearest: at, second: at, direct: direct}
+	t.nearest.pos = at.pos.Side(at.face.Opposite())
+	if from.allowConnection(g, &t, &direct) {
+		return true
+	}
+	if from.kind.group() != KindWire {
+		return false
+	}
+	near := t.nearest.pos
+	return g.dotOrLine(near, near.X-at.pos.X, near.Z-at.pos.Z)
+}
+
 // Create makes a component of kind k at pos with direction dir, or returns the
 // one already there of that kind. It joins the graph at the next
 // UpdateDependencies. While locked it only looks.
@@ -150,7 +234,7 @@ func (g *System) Create(pos Pos, k Kind, dir Face) *Component {
 	if c := g.Component(pos, k); c != nil || g.locked {
 		return c
 	}
-	c := newComponent(k)
+	c := newComponent(k, g.rules)
 	c.pos, c.chunk, c.dir = pos, pos.Chunk(), dir
 	g.add(pos, c)
 	return g.Component(pos, k)
@@ -200,9 +284,7 @@ func (g *System) Invalidate(pos Pos) {
 		return
 	}
 	if c := g.live(pos); c != nil {
-		for i := range c.sources {
-			g.schedule(c.sources[i].pos, c.sources[i].c)
-		}
+		g.scheduleSourcesAt(c)
 		return
 	}
 	for f := Down; f < NoFace; f++ {
@@ -212,9 +294,16 @@ func (g *System) Invalidate(pos Pos) {
 			continue
 		}
 		g.schedule(n, c)
-		for i := range c.sources {
-			g.schedule(c.sources[i].pos, c.sources[i].c)
-		}
+		g.scheduleSourcesAt(c)
+	}
+}
+
+// scheduleSourcesAt queues what stands at the place each source of c is recorded at. That is
+// not always the component the entry reads: a rail entry taken over by another source keeps the
+// first one's place, and it is the one standing there that searches again.
+func (g *System) scheduleSourcesAt(c *Component) {
+	for i := range c.sources {
+		g.schedule(c.sources[i].pos, g.live(c.sources[i].pos))
 	}
 }
 
@@ -225,7 +314,7 @@ func (g *System) ChunkLoaded(origin Pos) {
 	if !ok {
 		return
 	}
-	for _, pos := range list {
+	for _, pos := range list.order {
 		c := g.live(pos)
 		if c == nil {
 			continue
@@ -236,6 +325,29 @@ func (g *System) ChunkLoaded(origin Pos) {
 		}
 	}
 	delete(g.waiting, origin)
+}
+
+// waitList is the positions whose paths stopped at one unloaded chunk, each once, in the order
+// they came, so ChunkLoaded works them out in the same order on any run.
+type waitList struct {
+	order []Pos
+	has   map[Pos]struct{}
+}
+
+// wait remembers that the paths of pos stopped at the unloaded chunk at origin. A position is
+// kept once however often its paths are walked while the chunk stays unloaded: a clock beside
+// one would otherwise add itself on every pulse for as long as the chunk is away.
+func (g *System) wait(origin, pos Pos) {
+	l, ok := g.waiting[origin]
+	if !ok {
+		l = &waitList{has: map[Pos]struct{}{}}
+		g.waiting[origin] = l
+	}
+	if _, ok := l.has[pos]; ok {
+		return
+	}
+	l.has[pos] = struct{}{}
+	l.order = append(l.order, pos)
 }
 
 // schedule queues a producer or capacitor to have its paths worked out again.
@@ -261,10 +373,18 @@ func (g *System) Tick() bool {
 	return false
 }
 
+// SignalTick reports whether block actors read what they feed the circuit this
+// tick, as a comparator does what is behind it: BDS's counter is below the
+// interval. Valid after Tick.
+func (g *System) SignalTick() bool { return g.counter < g.Interval }
+
 // UpdateDependencies applies the removals and additions queued since last time
 // and works out the paths they changed. w may be nil, in which case no powered
 // blocks are found.
 func (g *System) UpdateDependencies(w World) {
+	if len(g.removals) > 0 || len(g.adds) > 0 {
+		g.stale = true
+	}
 	for _, r := range g.removals {
 		g.removeNow(r.pos, r.c)
 	}
@@ -279,7 +399,12 @@ func (g *System) UpdateDependencies(w World) {
 	g.evaluated = false
 }
 
-// removeNow takes c out of the graph and queues everything that may have used it.
+// removeNow takes c out of the graph as BDS does. Its relationship list goes, and only the
+// components c feeds lose entries: each drops every entry recorded at pos, whichever component
+// it reads, and then any left that read c, queueing itself for those. Other components its
+// search reached keep what they hold, so an entry of another source's that a rail copied with
+// c's place is kept where c never fed that rail. What fed c and what stands beside pos search
+// again, and c leaves the dests of what fed it.
 func (g *System) removeNow(pos Pos, c *Component) {
 	if g.all[pos] == c {
 		delete(g.all, pos)
@@ -294,53 +419,38 @@ func (g *System) removeNow(pos Pos, c *Component) {
 				}
 			}
 		}
-		for _, r := range g.relation[pos] {
-			if d := g.live(r.pos); d != nil {
-				d.removeSourceAt(pos, c)
-			}
-		}
 		delete(g.relation, pos)
 	}
+	// What fed the one leaving searches again as the entry has it: where a rail entry was
+	// taken over, the component that took it searches from the first one's place, and what
+	// it reaches from there then reads that component.
 	for i := range c.sources {
 		g.schedule(c.sources[i].pos, c.sources[i].c)
 	}
-	for i := range c.side {
-		g.schedule(c.side[i].pos, c.side[i].c)
-	}
 	for len(c.dests) > 0 {
 		d := c.dests[0].c
-		c.dests = c.dests[1:]
-		g.scheduleAround(d)
-		d.removeSourceOfLeaving(c)
-	}
-	g.scheduleNear(pos)
-}
-
-// removeSourceOfLeaving drops c from the lists without touching c's own counts.
-func (c *Component) removeSourceOfLeaving(from *Component) {
-	is := func(s *source) bool { return s.c == from }
-	c.sources = keepSources(c.sources, is)
-	c.side = keepSources(c.side, is)
-}
-
-// keepSources removes the entries drop says.
-func keepSources(list []source, drop func(*source) bool) []source {
-	kept := list[:0]
-	for i := range list {
-		if !drop(&list[i]) {
-			kept = append(kept, list[i])
+		d.removeSourceAt(pos, c)
+		if d.hasSourceAny(c) {
+			g.schedule(d.pos, d)
+			d.removeSourceOf(c)
+		}
+		// Counts that went wrong must not keep the loop going.
+		if len(c.dests) > 0 && c.dests[0].c == d {
+			c.dests = append(c.dests[:0], c.dests[1:]...)
 		}
 	}
-	clear(list[len(kept):])
-	return kept
+	for f := Down; f < NoFace; f++ {
+		if n := g.live(pos.Side(f)); n != nil {
+			g.scheduleAround(n)
+		}
+	}
+	c.forgetSources()
 }
 
-// scheduleAround queues d and what feeds it.
+// scheduleAround queues d and what stands where each of its sources is recorded.
 func (g *System) scheduleAround(d *Component) {
 	g.schedule(d.pos, d)
-	for i := range d.sources {
-		g.schedule(d.sources[i].pos, d.sources[i].c)
-	}
+	g.scheduleSourcesAt(d)
 }
 
 // scheduleNear queues every component touching pos, on its level and the levels
@@ -350,8 +460,16 @@ func (g *System) scheduleNear(pos Pos) {
 		for f := Down; f < NoFace; f++ {
 			n := pos.Side(f)
 			n.Y += dy
-			if c := g.live(n); c != nil {
-				g.scheduleAround(c)
+			c := g.live(n)
+			if c == nil {
+				continue
+			}
+			// One that starts paths searches again itself; anything else sends what
+			// stands at its sources.
+			if k := c.kind.group(); k == KindProducer || k == KindCapacitor {
+				g.schedule(n, c)
+			} else {
+				g.scheduleSourcesAt(c)
 			}
 		}
 	}
@@ -381,6 +499,8 @@ func (g *System) insert(pos Pos, c *Component) {
 		}
 		delete(g.all, pos)
 		g.dropOrder(old)
+		old.forgetSources()
+		old.removed = true
 	}
 	g.all[pos] = c
 	g.order = append(g.order, c)
@@ -422,7 +542,12 @@ func (g *System) applyUpdates(w World) {
 		}
 		g.relation[u.pos] = list[:0]
 	}
-	for _, u := range g.updates {
+	// BDS keeps what is queued in a hash table that hands back the newest first, so the
+	// source queued last finds its paths first. The order shows where sources share rails: a
+	// rail copies what the rail before it holds, whoever put it there, so the one that
+	// searches last takes over the entries of the one before.
+	for i := len(g.updates) - 1; i >= 0; i-- {
+		u := g.updates[i]
 		if !u.c.removed {
 			g.findRelationships(u.pos, u.c, w)
 		}
@@ -432,6 +557,7 @@ func (g *System) applyUpdates(w World) {
 	for _, c := range g.order {
 		c.updateDependencies(g)
 	}
+	g.stale = true
 }
 
 // findRelationships walks out from c along everything a signal can reach,
@@ -441,7 +567,7 @@ func (g *System) findRelationships(pos Pos, c *Component, w World) {
 	g.queue = append(g.queue[:0], tracking{current: start, origin: start, nearest: start, second: start, direct: true})
 	for head := 0; head < len(g.queue); head++ {
 		t := g.queue[head]
-		if t.damping > maxDamping {
+		if t.damping > g.rules.SignalReach {
 			continue
 		}
 		if t.nearest.kind != KindPowered {
@@ -470,14 +596,14 @@ func (g *System) findBlocks(pos Pos, w World) {
 			continue
 		}
 		if !w.Loaded(n) {
-			g.waiting[n.Chunk()] = append(g.waiting[n.Chunk()], pos)
+			g.wait(n.Chunk(), pos)
 			continue
 		}
 		power := w.BlockPower(n)
 		if power == PowerNone {
 			continue
 		}
-		c := newComponent(KindPowered)
+		c := newComponent(KindPowered, g.rules)
 		c.pos, c.chunk, c.dir = n, n.Chunk(), NoFace
 		c.first = false
 		if power == PowerInsulator {
@@ -511,11 +637,93 @@ func (g *System) searchLevels(start Pos, t *tracking) {
 		}
 		g.tryWireAround(start, t, down)
 	case KindWire:
-		if a := g.poweredAt(up); a == nil || a.allowUp {
+		toUp, toDown := g.wireLevels(pos)
+		if toUp {
 			g.tryWireAround(start, t, up)
 		}
-		if b := g.poweredAt(down); b == nil || !b.allowUp {
+		if toDown {
 			g.tryWireAround(start, t, down)
+		}
+	case KindRail:
+		// Rails carry on up and down a slope: the next rail is one level up or down on a side.
+		for _, level := range [...]Pos{up, down} {
+			for _, f := range sides {
+				n := level.Side(f)
+				if c := g.live(n); c != nil && c.kind == KindRail {
+					g.tryPath(start, t, c, n, f)
+				}
+			}
+		}
+	}
+}
+
+// EachRailAlong calls fn for each rail the rail at p shares power with along its line: the
+// rails a power the rail at p takes directly is carried on to, which are also the rails
+// whose direct power is carried to it. It follows the rails as a signal's search does
+// (railJoins, and one level up or down for a slope) both ways, at most Rules.RailReach - 1
+// rails away, and gives each rail's component, position and how many rails away it is (1
+// for the next). Nothing happens when p holds no rail. Runs: as Component.EachSource.
+func (g *System) EachRailAlong(p Pos, fn func(c *Component, pos Pos, steps int32)) {
+	c := g.live(p)
+	if c == nil || c.kind != KindRail {
+		return
+	}
+	g.railWalk(c, p, c.dir, 1, fn)
+	g.railWalk(c, p, c.dir.Opposite(), 1, fn)
+}
+
+// railWalk is EachRailAlong one way: from the rail c at pos towards its face f, the rails
+// steps and more away.
+func (g *System) railWalk(c *Component, pos Pos, f Face, steps int32, fn func(c *Component, pos Pos, steps int32)) {
+	if steps >= g.rules.RailReach {
+		return
+	}
+	for _, at := range [...]Pos{pos.Side(f), pos.Side(Up).Side(f), pos.Side(Down).Side(f)} {
+		if o := g.live(at); o != nil && c.railJoins(o, f) {
+			fn(o, at, steps)
+			g.railWalk(o, at, f, steps+1, fn)
+		}
+	}
+}
+
+// wireLevels is whether a signal on the wire at pos may try the wire one level up (the block
+// above lets it past) and one level down (the block below lets it down).
+func (g *System) wireLevels(pos Pos) (up, down bool) {
+	a, b := g.poweredAt(pos.Side(Up)), g.poweredAt(pos.Side(Down))
+	return a == nil || a.allowUp, b == nil || !b.allowUp
+}
+
+// EachWireStep calls fn for each wire a signal on the wire at p moves on to, by the rules of
+// a signal's search: the wire beside it, and the wire one level up or down that the blocks
+// in between let it reach (wireLevels, allowWire). Nothing happens when p holds no wire.
+// Runs: as Component.EachSource.
+func (g *System) EachWireStep(p Pos, fn func(n Pos)) {
+	c := g.live(p)
+	if c == nil || c.kind.group() != KindWire {
+		return
+	}
+	from := slot{c: c, pos: p, face: c.dir, kind: KindWire}
+	try := func(n Pos, f Face) {
+		o := g.live(n)
+		if o == nil || o.kind.group() != KindWire {
+			return
+		}
+		t := tracking{current: slot{c: o, pos: n, face: f, kind: KindWire}, nearest: from, second: from}
+		direct := true
+		if c.allowWire(g, &t, &direct) {
+			fn(n)
+		}
+	}
+	for _, f := range sides {
+		try(p.Side(f), f)
+	}
+	up, down := g.wireLevels(p)
+	for _, level := range [...]Pos{p.Side(Up), p.Side(Down)} {
+		if level.Y > p.Y && !up || level.Y < p.Y && !down {
+			continue
+		}
+		for _, f := range sides {
+			try(level.Side(f), f)
 		}
 	}
 }
@@ -633,18 +841,179 @@ func (g *System) climbable(c *Component) bool {
 	return c.kind != KindRepeater && c.kind != KindPulse && c.kind.group() == KindWire
 }
 
+// Merge moves everything src holds into g, which keeps its components where both
+// have one and its own place in the interval: src's circuits may evaluate a tick
+// sooner or later once. src is empty afterwards. Neither may be ticking.
+func (g *System) Merge(src *System) {
+	g.stale, src.stale = true, true
+	for _, c := range src.order {
+		if _, ok := g.all[c.pos]; ok {
+			continue
+		}
+		c.rules = g.rules
+		g.all[c.pos] = c
+		g.order = append(g.order, c)
+	}
+	for i := range src.adds {
+		src.adds[i].c.rules = g.rules
+	}
+	for _, l := range src.chunks {
+		if own, ok := g.byChunk[l.origin]; ok {
+			own.entries = append(own.entries, l.entries...)
+			continue
+		}
+		g.byChunk[l.origin] = l
+		g.chunks = append(g.chunks, l)
+	}
+	for pos, list := range src.relation {
+		g.relation[pos] = append(g.relation[pos], list...)
+	}
+	for origin, list := range src.waiting {
+		for _, pos := range list.order {
+			g.wait(origin, pos)
+		}
+	}
+	for pos := range src.updating {
+		g.updating[pos] = true
+	}
+	g.adds = append(g.adds, src.adds...)
+	g.updates = append(g.updates, src.updates...)
+	g.removals = append(g.removals, src.removals...)
+	*src = *New()
+}
+
+// RecheckWaiting works out again the paths that stopped at a chunk that can be
+// read now, as after a merge brought it in. Chunks go in position order, so the
+// result does not depend on the map.
+func (g *System) RecheckWaiting(w World) {
+	origins := make([]Pos, 0, len(g.waiting))
+	for origin := range g.waiting {
+		if w.Loaded(origin) {
+			origins = append(origins, origin)
+		}
+	}
+	slices.SortFunc(origins, func(a, b Pos) int {
+		return cmp.Or(cmp.Compare(a.X, b.X), cmp.Compare(a.Z, b.Z))
+	})
+	for _, origin := range origins {
+		g.ChunkLoaded(origin)
+	}
+}
+
+// SplitOff moves the chunks in says into to, an empty System. Links between the
+// two are cut, as the two tick apart from now on, and paths that used one are
+// worked out again. Neither may be ticking.
+func (g *System) SplitOff(to *System, in func(origin Pos) bool) {
+	g.stale, to.stale = true, true
+	to.Interval, to.counter = g.Interval, g.counter
+	*to.rules = *g.rules
+	moved := map[*Component]bool{}
+	for _, c := range g.order {
+		if in(c.chunk) {
+			moved[c] = true
+			c.rules = to.rules
+			to.all[c.pos] = c
+			to.order = append(to.order, c)
+			delete(g.all, c.pos)
+		}
+	}
+	g.order = slices.DeleteFunc(g.order, func(c *Component) bool { return moved[c] })
+	for _, l := range g.chunks {
+		if in(l.origin) {
+			to.byChunk[l.origin] = l
+			to.chunks = append(to.chunks, l)
+			delete(g.byChunk, l.origin)
+		}
+	}
+	g.chunks = slices.DeleteFunc(g.chunks, func(l *chunkList) bool { return in(l.origin) })
+	for pos, list := range g.relation {
+		if in(pos.Chunk()) {
+			to.relation[pos] = list
+			delete(g.relation, pos)
+		}
+	}
+	for origin, list := range g.waiting {
+		if in(origin) {
+			to.waiting[origin] = list
+			delete(g.waiting, origin)
+		}
+	}
+	movePending := func(list []pending) (kept, gone []pending) {
+		for _, p := range list {
+			if in(p.pos.Chunk()) {
+				gone = append(gone, p)
+			} else {
+				kept = append(kept, p)
+			}
+		}
+		return kept, gone
+	}
+	g.adds, to.adds = movePending(g.adds)
+	for i := range to.adds {
+		to.adds[i].c.rules = to.rules
+	}
+	g.removals, to.removals = movePending(g.removals)
+	g.updates, to.updates = movePending(g.updates)
+	for _, p := range to.updates {
+		to.updating[p.pos] = true
+		delete(g.updating, p.pos)
+	}
+	cutLinks(g, moved, false)
+	cutLinks(to, moved, true)
+}
+
+// cutLinks drops the sources of g's components that now live in the other System,
+// and queues what they fed to find its paths again. isMoved says which side g is.
+func cutLinks(g *System, moved map[*Component]bool, isMoved bool) {
+	for _, c := range g.order {
+		other := func(s *source) bool { return moved[s.c] != isMoved }
+		if !slices.ContainsFunc(c.sources, func(s source) bool { return other(&s) }) &&
+			!slices.ContainsFunc(c.side, func(s source) bool { return other(&s) }) {
+			continue
+		}
+		c.sources = c.dropSources(c.sources, other)
+		c.side = c.dropSources(c.side, other)
+		g.scheduleAround(c)
+	}
+}
+
 // Evaluate runs one round of every loaded chunk's components, in BDS's phases:
 // all inputs are read, then producers and capacitors change, then everything
 // else, then repeaters lock. Chunks run in the order their first component came.
-func (g *System) Evaluate(w World) {
+func (g *System) Evaluate(w World) { g.EvaluateParallel(w, nil) }
+
+// Runner calls fn(i) once for each i in [0, n), on any goroutines, and returns once every
+// call has. Helix passes its Region.Parallel.
+type Runner func(n int, fn func(i int))
+
+// EvaluateParallel is Evaluate with the circuits that share nothing (islands) evaluated by
+// run, so an engine can spread them over cores. Each island still runs BDS's four phases
+// over its components in the order Evaluate would, and no island reads or changes another,
+// so the result is the same as Evaluate's on any number of cores. A nil run is Evaluate.
+func (g *System) EvaluateParallel(w World, run Runner) {
 	for _, l := range g.chunks {
-		l.loaded = w == nil || w.ChunksLoaded(l.origin, loadRadius)
+		l.loaded = w == nil || w.ChunksLoaded(l.origin, g.rules.LoadRadius)
 	}
-	g.runPhase(phaseCache)
-	g.runPhase(phaseProducer)
-	g.runPhase(phaseOther)
-	g.runPhase(phaseLock)
 	g.evaluated = true
+	if g.rec.on {
+		// Recorded evaluations run in Evaluate's order, on this goroutine.
+		g.rec.begin()
+		run = nil
+	}
+	if run == nil {
+		g.runPhase(phaseCache)
+		g.runPhase(phaseProducer)
+		g.runPhase(phaseOther)
+		g.runPhase(phaseLock)
+		return
+	}
+	if g.stale {
+		g.findIslands()
+	}
+	if g.islandFn == nil {
+		g.islandFn = g.evaluateIsland
+	}
+	run(len(g.islands), g.islandFn)
 }
 
 // runPhase runs one phase over all chunks.
@@ -654,21 +1023,122 @@ func (g *System) runPhase(phase uint8) {
 			continue
 		}
 		for i := range l.entries {
-			e := &l.entries[i]
-			if e.phases&phase == 0 || e.c.removed {
-				continue
-			}
-			switch phase {
-			case phaseCache:
-				e.c.cache()
-			case phaseLock:
-				e.c.checkLock()
-			default:
-				if e.c.evaluate() {
-					e.c.needsUpdate = true
-				}
+			if runEntry(&l.entries[i], phase) && g.rec.on {
+				g.rec.add(l.entries[i].c, phase)
 			}
 		}
+	}
+}
+
+// runEntry runs one phase of one component, and reports whether the component changed in
+// it: its evaluation told its block or changed its strength, or its lock changed.
+func runEntry(e *entry, phase uint8) bool {
+	if e.phases&phase == 0 || e.c.removed {
+		return false
+	}
+	switch phase {
+	case phaseCache:
+		e.c.cache()
+	case phaseLock:
+		was := e.c.locked
+		e.c.checkLock()
+		return e.c.locked != was
+	default:
+		strength, on := e.c.strength, e.c.on
+		if e.c.evaluate() {
+			e.c.needsUpdate = true
+			return true
+		}
+		return e.c.strength != strength || e.c.on != on
+	}
+	return false
+}
+
+// island is a circuit no other reaches: its components, in Evaluate's order.
+type island struct {
+	items []islandItem
+}
+
+// islandItem is one component of an island: entry i of chunk list l.
+type islandItem struct {
+	l *chunkList
+	i int
+}
+
+// evaluateIsland runs the four phases over island i.
+func (g *System) evaluateIsland(i int) {
+	items := g.islands[i].items
+	for _, phase := range [...]uint8{phaseCache, phaseProducer, phaseOther, phaseLock} {
+		for _, it := range items {
+			if it.l.loaded {
+				runEntry(&it.l.entries[it.i], phase)
+			}
+		}
+	}
+}
+
+// findIslands splits the components into islands: those linked as sources, sides,
+// destinations or torch rings share one. Islands and their components keep Evaluate's
+// order (chunks in order, components in each chunk's order), so the split is the same
+// every time.
+func (g *System) findIslands() {
+	g.stale = false
+	index := map[*Component]int{}
+	var at []islandItem
+	for _, l := range g.chunks {
+		for i := range l.entries {
+			index[l.entries[i].c] = len(at)
+			at = append(at, islandItem{l: l, i: i})
+		}
+	}
+	parent := make([]int, len(at))
+	for i := range parent {
+		parent[i] = i
+	}
+	find := func(i int) int {
+		for parent[i] != i {
+			parent[i] = parent[parent[i]]
+			i = parent[i]
+		}
+		return i
+	}
+	join := func(a int, b *Component) {
+		j, ok := index[b]
+		if !ok {
+			return
+		}
+		ra, rb := find(a), find(j)
+		if ra != rb {
+			parent[max(ra, rb)] = min(ra, rb)
+		}
+	}
+	for i, it := range at {
+		c := it.l.entries[it.i].c
+		for k := range c.sources {
+			join(i, c.sources[k].c)
+		}
+		for k := range c.side {
+			join(i, c.side[k].c)
+		}
+		for k := range c.dests {
+			join(i, c.dests[k].c)
+		}
+		if c.chain != nil {
+			join(i, c.chain)
+		}
+	}
+	clear(g.islands)
+	g.islands = g.islands[:0]
+	of := map[int]int{}
+	for i, it := range at {
+		root := find(i)
+		n, ok := of[root]
+		if !ok {
+			n = len(g.islands)
+			of[root] = n
+			g.islands = append(g.islands, island{})
+		}
+		g.islands[n].items = append(g.islands[n].items, it)
 	}
 }
 
